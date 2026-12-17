@@ -12,7 +12,7 @@ import { SQLiteStorage } from "../storage/sqlite.js";
 import { parseGraduationExportArguments, runGraduationExportCli } from "./graduation-export.js";
 
 const RECORDED_AT = "2026-10-01T00:00:00.000Z";
-const scene = { id: "verification", title: "照合", applies: "照合作業", notes: ["照合結果を記録する"] };
+const scene = { id: "verification", title: "照合", applies: "照合作業", keywords: ["照合"], notes: ["照合結果を記録する"] };
 
 describe("graduation export CLI", () => {
   let tempDir: string;
@@ -191,6 +191,34 @@ describe("graduation export CLI", () => {
     }
     expect(JSON.parse(readFileSync(outputPath, "utf8")).principles).toMatchObject([{ principle_key: validKey }]);
     expect(readGraduations()).toEqual([{ bundle_key: validKey, revoked_at: null }]);
+  });
+
+  it("場面のファイルが壊れている夜は、卒業の記録を変えずstderrに1行出す", () => {
+    process.env.WASURENAGUSA_GRADUATION = "on";
+    migrateToV13();
+    const key = recordRule("照合結果を記録する");
+    const scenesPath = join(memoryPath, "scenes.json");
+    writeFileSync(scenesPath, JSON.stringify({ version: 1, scenes: [{ ...scene, covers: [key] }] }));
+    expect(JSON.parse(runChild(["--out", outputPath]).stdout)).toMatchObject({ graduatedCount: 1, newlyGraduated: 1 });
+
+    writeFileSync(scenesPath, "{ \"version\": 1, \"scenes\": [");
+    const broken = runChild(["--out", outputPath]);
+
+    expect(broken.status).toBe(0);
+    expect(broken.stderr.trimEnd().split("\n")).toEqual(["graduation-export: scenes file is unreadable; graduation records were left unchanged"]);
+    expect(JSON.parse(broken.stdout)).toMatchObject({ graduatedCount: 1, newlyGraduated: 0, revoked: 0 });
+    expect(readGraduations()).toEqual([{ bundle_key: key, revoked_at: null }]);
+  });
+
+  it("判定役が動かないとき、keywordsの無い場面に載った指摘は卒業させない", () => {
+    process.env.WASURENAGUSA_GRADUATION = "on";
+    migrateToV13();
+    const key = recordRule("照合結果を記録する");
+    const { keywords: _keywords, ...sceneWithoutKeywords } = scene;
+    writeFileSync(join(memoryPath, "scenes.json"), JSON.stringify({ version: 1, scenes: [{ ...sceneWithoutKeywords, covers: [key] }] }));
+
+    expect(JSON.parse(runChild(["--out", outputPath]).stdout)).toMatchObject({ candidateCount: 1, graduatedCount: 0, newlyGraduated: 0 });
+    expect(readGraduations()).toEqual([]);
   });
 
   it.each(["coversなし", "scenes.jsonなし"])("%sでは卒業せず関連する指摘を出し続ける", async (input) => {

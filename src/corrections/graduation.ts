@@ -276,7 +276,7 @@ export function correctionGraduationExclusionSql(
   db: Pick<Database.Database, "prepare">,
   mode?: GraduationMode,
 ): string {
-  if (!isCorrectionGraduationEnabled(mode) || !hasGraduationTable(db)) return "";
+  if ((mode ?? resolveGraduationMode(process.env.WASURENAGUSA_GRADUATION)) !== "on" || !hasGraduationTable(db)) return "";
   return `
     AND NOT EXISTS (
       SELECT 1 FROM owner_correction_graduations AS graduation
@@ -455,6 +455,7 @@ function revokeGraduationsWithNewEvidence(
         JOIN owner_correction_events AS event ON event.event_id = evidence.event_id
         WHERE julianday(event.observed_at) > julianday(graduation.graduated_at)
           AND julianday(event.observed_at) <= julianday(?)
+          AND event.source_kind <> 'legacy_import'
           AND (
             evidence.bundle_key = graduation.bundle_key
             OR EXISTS (
@@ -570,6 +571,7 @@ function buildProposal(
   const activeKeys = new Set(history.filter((row) => row.revoked_at === null).map((row) => row.bundle_key));
   const blockedKeys = readRegraduationBlockedKeys(history);
   const entries: CorrectionGraduationEntry[] = [];
+  const unexpectedFailures = new Map<string, number>();
   for (const bundle of readGraduationBundles(db, input.at)) {
     if (bundle.confirmed_at === null) continue;
     if (!activeKeys.has(bundle.bundle_key) && blockedKeys.has(bundle.bundle_key)) continue;
@@ -578,9 +580,20 @@ function buildProposal(
         && !hasCorrectionComplianceCheckerForPrinciple(db as Database.Database, bundle.bundle_key)) continue;
       entries.push(deriveEntry(db, bundle, input.at));
     } catch (error) {
-      if (error instanceof GraduationEntryError) skipped[error.reason] += 1;
-      else skipped.other += 1;
+      if (error instanceof GraduationEntryError) {
+        skipped[error.reason] += 1;
+      } else {
+        // 想定していない失敗も1件で全体を止めないが、黙って捨てない。理由と件数を stderr に残す
+        // （束のキーと規則文は出さない）。
+        skipped.other += 1;
+        let message = String(error);
+        if (error instanceof Error) message = error.message;
+        unexpectedFailures.set(message, (unexpectedFailures.get(message) ?? 0) + 1);
+      }
     }
+  }
+  for (const [message, count] of unexpectedFailures) {
+    process.stderr.write(`correction graduation skipped ${count} bundle(s): ${message}\n`);
   }
   entries.sort((left, right) => compareText(left.principle_key, right.principle_key));
   return {
@@ -647,9 +660,9 @@ export function createCorrectionGraduationProposal(
     const history = readGraduationHistory(db);
     const proposal = buildProposal(db, { ...input, at }, history, counts.skipped);
     if (writeProposal !== undefined) writeProposal(proposal);
-    if (mode === "on") {
-      const { scenes = [] } = input;
-      const linked = reconcileSceneGraduations(db, proposal, history, scenes);
+    // scenes が undefined ＝ 場面のファイルが読めなかった夜。卒業の記録を変えない。
+    if (mode === "on" && input.scenes !== undefined) {
+      const linked = reconcileSceneGraduations(db, proposal, history, input.scenes);
       counts.newlyGraduated = linked.newlyGraduated;
       counts.revoked += linked.revoked;
     }

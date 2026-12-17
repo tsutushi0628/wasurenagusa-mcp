@@ -12,7 +12,7 @@ import {
   type CorrectionGraduationCounts,
   type GraduationMode,
 } from "../corrections/graduation.js";
-import { loadScenes, type Scene } from "../scenes/store.js";
+import { loadScenesStrict, type Scene } from "../scenes/store.js";
 import { CORRECTION_PRINCIPLES_SCHEMA_VERSION } from "../storage/correction-schema.js";
 import { getSchemaVersion } from "../storage/schema.js";
 import { SQLiteStorage } from "../storage/sqlite.js";
@@ -93,8 +93,17 @@ export async function runGraduationExportCli(args: string[] = process.argv.slice
     if (readSchemaVersion(storage) < CORRECTION_PRINCIPLES_SCHEMA_VERSION) {
       return { mode, status: "schema_unavailable", ...emptyCorrectionGraduationCounts() };
     }
-    let scenes: Scene[] = [];
-    if (mode === "on") scenes = await loadScenes(memoryPath);
+    let scenes: Scene[] | undefined = [];
+    if (mode === "on") {
+      scenes = await loadScenesStrict(memoryPath);
+      if (scenes === undefined) {
+        process.stderr.write("graduation-export: scenes file is unreadable; graduation records were left unchanged\n");
+      } else if (process.env.WASURENAGUSA_SCENE_JUDGE !== "jev") {
+        // 判定役が動かないとき、keywords の無い場面は一度も選ばれない。
+        // そういう場面に載った指摘を卒業させると、どこからも出なくなるので数に入れない。
+        scenes = scenes.filter(({ keywords }) => keywords.length > 0);
+      }
+    }
     const generatedAt = new Date().toISOString();
     let outputPath = join(memoryPath, "reports", "graduation", `proposal-${generatedAt.slice(0, 10)}.json`);
     if (parsedArgs.outputPath !== undefined) outputPath = resolve(parsedArgs.outputPath);

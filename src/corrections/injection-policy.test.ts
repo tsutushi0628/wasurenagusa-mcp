@@ -1287,6 +1287,44 @@ describe("owner correction injection policy", () => {
     expect(readStrength()).toEqual({ bundle: 5, memory: 8 });
   });
 
+  it.each(["correction_recur", "correction_record"])("%sは原文が無くても卒業を取り消して差し込みに戻す", (tool) => {
+    migrateToV13();
+    process.env.WASURENAGUSA_GRADUATION = "on";
+    const { bundleKey, rule, scene } = recordExplicitRule(storage, {
+      rule: "照合結果を確認する", scene: "照合結果を確認する", at: "2026-10-01T00:00:00.000Z",
+    });
+    createCorrectionGraduationProposal(storage, {
+      at: "2026-10-02T00:00:00.000Z", sourceHead: "a".repeat(40), scenes: [{ ...verificationScene, covers: [bundleKey] }],
+    });
+    const injectedKeys = () => selectCorrectionInjections(storage, request({ query: rule })).rules.map((entry) => entry.bundleKey);
+    expect(injectedKeys()).not.toContain(bundleKey);
+
+    const at = "2026-10-03T00:00:00.000Z";
+    if (tool === "correction_recur") recurExplicitRule(storage, { query: rule, quote: "  ", at, project: "fixture-project" });
+    else recordExplicitRule(storage, { rule, scene, at });
+
+    expect(storage.runCorrectionTransaction(({ db }) => db.prepare(
+      "SELECT revoked_at, revoke_reason FROM owner_correction_graduations WHERE bundle_key = ?",
+    ).all(bundleKey))).toEqual([{ revoked_at: at, revoke_reason: "new_evidence" }]);
+    expect(injectedKeys()).toContain(bundleKey);
+  });
+
+  it("shadowでは、有効な卒業の行があっても差し込みから外さない", () => {
+    migrateToV13();
+    process.env.WASURENAGUSA_GRADUATION = "on";
+    const { bundleKey, rule } = recordExplicitRule(storage, {
+      rule: "照合結果を確認する", scene: "照合結果を確認する", at: "2026-10-01T00:00:00.000Z",
+    });
+    createCorrectionGraduationProposal(storage, {
+      at: "2026-10-02T00:00:00.000Z", sourceHead: "a".repeat(40), scenes: [{ ...verificationScene, covers: [bundleKey] }],
+    });
+    const injectedKeys = () => selectCorrectionInjections(storage, request({ query: rule })).rules.map((entry) => entry.bundleKey);
+    expect(injectedKeys()).not.toContain(bundleKey);
+
+    process.env.WASURENAGUSA_GRADUATION = "shadow";
+    expect(injectedKeys()).toContain(bundleKey);
+  });
+
   it("開始時にtopicごとに巡回し、6件を超える常時規則を未到達にする", () => {
     addRule({ bundleKey: "design-first", topicKey: "design_components", intensity: 5 });
     addRule({ bundleKey: "design-second", topicKey: "design_components", intensity: 5 });

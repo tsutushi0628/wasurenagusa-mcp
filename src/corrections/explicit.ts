@@ -113,6 +113,9 @@ export function recordExplicitRule(storage: SQLiteStorage, input: ExplicitRuleIn
         insertEvent(db, { eventId, at: quoteAt, quote, project: projectColumn, sourceKind });
         const addedEvidence = insertEvidence(db, eventId, bundleKey, scene);
         if (addedEvidence && sourceKind === "user") revokeCorrectionGraduationForEvidence(db, bundleKey, at);
+      } else if (sourceKind === "user") {
+        // 原文が無くても、同じ規則をまた記録したなら卒業は取り消す（correction_recur と同じ扱い）。
+        revokeCorrectionGraduationForEvidence(db, bundleKey, at);
       }
       db.prepare(`
         UPDATE owner_correction_bundles
