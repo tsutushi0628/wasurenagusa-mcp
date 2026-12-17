@@ -783,15 +783,15 @@ function getOutputForNonStart(rendered: CorrectionRenderResult): string {
 
 async function preparePromptScenes(
   memoryPath: string,
-  sessionId: string,
   prompt: string,
   deadlineAt: number,
+  emittedSceneIds: Promise<Set<string>>,
 ): Promise<SceneSelection | undefined> {
   const remainingMs = deadlineAt - Date.now();
   if (remainingMs <= 0) return undefined;
   let timer: NodeJS.Timeout | undefined;
   const prepare = async () => {
-    const excludedSceneIds = await readEmittedSceneIds(memoryPath, sessionId);
+    const excludedSceneIds = await emittedSceneIds;
     return selectScenes({
       memoryPath, text: prompt, kind: "prompt", excludedSceneIds, deadlineAt,
       minimumJudgeTimeoutMs: SCENE_JUDGE_MINIMUM_TIMEOUT_MS,
@@ -1094,12 +1094,17 @@ export async function main(): Promise<ContextHookStatus> {
     const currentProject = basename(projectRoot);
     const memoryPath = getMemoryPath(projectRoot);
     let sceneStartedAt: number | undefined;
+    let alreadyEmittedSceneIds: string[] = [];
     let pendingSceneSelection: Promise<SceneSelection | undefined> | undefined;
     if (hookInput.hook_event_name === "SessionStart" || hookInput.hook_event_name === "PreCompact") {
       sceneReset = clearEmittedScenes(memoryPath, hookInput.session_id);
     } else if (hookInput.hook_event_name === "UserPromptSubmit" && !automatedPrompt && hookInput.prompt?.trim()) {
       sceneStartedAt = Date.now();
-      pendingSceneSelection = preparePromptScenes(memoryPath, hookInput.session_id, hookInput.prompt, sceneDeadlineAt);
+      const priorSceneIds = readEmittedSceneIds(memoryPath, hookInput.session_id).then((ids) => {
+        alreadyEmittedSceneIds = [...ids];
+        return ids;
+      });
+      pendingSceneSelection = preparePromptScenes(memoryPath, hookInput.prompt, sceneDeadlineAt, priorSceneIds);
     }
     const correctionLoopRequested = correctionFeatureModes.correctionLoop === "on";
     const dbPath = join(memoryPath, config.sqliteFile);
@@ -1342,8 +1347,11 @@ export async function main(): Promise<ContextHookStatus> {
           emittedIds = sceneOutput.render.emittedSceneIds;
         }
       }
+      const { transcript_path: transcriptPath = null } = hookInput;
       await Promise.all([
-        logSceneSelection(memoryPath, "prompt", observation, emittedIds),
+        logSceneSelection(memoryPath, "prompt", observation, emittedIds, {
+          sessionId: hookInput.session_id, transcriptPath, alreadyEmittedSceneIds,
+        }),
         recordEmittedScenes(memoryPath, hookInput.session_id, emittedIds),
       ]);
     }

@@ -9,16 +9,18 @@
 import { readFileSync } from "fs";
 import { basename, join } from "path";
 import { SQLiteStorage } from "../storage/sqlite.js";
-import { config, getMemoryPath } from "../config.js";
+import { config, getCliMemoryDirectory, getMemoryPath } from "../config.js";
 import { countExplicitRules, recordExplicitRule, renderRulesForSubagent, findExplicitRules } from "../corrections/explicit.js";
 import { logSceneSelection } from "../scenes/log.js";
+import { scoreRegressionCases } from "../scenes/regression.js";
 import { appendSceneOutput, renderScenes } from "../scenes/render.js";
+import { buildSceneReport, formatSceneReport } from "../scenes/report.js";
 import { selectScenes, type SceneSelection } from "../scenes/select.js";
 import { loadScenes } from "../scenes/store.js";
 import { findProjectRoot } from "../utils/projectRoot.js";
 import { isDirectRun } from "../utils/cli-entry.js";
 
-const RULES_USAGE = "usage: wasurenagusa-rules inject-sub|import-rulings|record|list|scene-check|scene-list\n";
+const RULES_USAGE = "usage: wasurenagusa-rules inject-sub|import-rulings|record|list|scene-check|scene-list|scene-score|scene-report\n";
 const INJECT_SUB_SCENE_JUDGE_TIMEOUT_MS = 2500;
 
 function parseArgs(argv: string[]): { command: string; positional: string[]; flags: Record<string, string | true> } {
@@ -158,6 +160,41 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     const scenes = await loadScenes(getMemoryPath(findProjectRoot(process.cwd())));
     const rows = scenes.map(({ id, title, notes, enabled }) => `${id}\t${title}\t${notes.length}\t${enabled}`);
     if (rows.length > 0) process.stdout.write(`${rows.join("\n")}\n`);
+    return 0;
+  }
+  if (command === "scene-score") {
+    if (positional.length > 0 || Object.keys(flags).some((key) => key !== "json") ||
+      (flags.json !== undefined && flags.json !== true)) {
+      process.stderr.write(RULES_USAGE);
+      return 2;
+    }
+    const score = await scoreRegressionCases(getCliMemoryDirectory(findProjectRoot(process.cwd())));
+    if (flags.json === true) {
+      process.stdout.write(`${JSON.stringify(score)}\n`);
+    } else {
+      const lines = [
+        `正しく出た\t${score.correct}`, `逃した\t${score.missed}`, `余分\t${score.extra}`, `採点から外した\t${score.skipped}`,
+        ...score.mismatches.map(({ caseNumber, missed, extra }) =>
+          `${caseNumber}\t逃した\t${JSON.stringify(missed)}\t余分\t${JSON.stringify(extra)}`),
+      ];
+      process.stdout.write(`${lines.join("\n")}\n`);
+    }
+    return 0;
+  }
+  if (command === "scene-report") {
+    let weeks = 4;
+    if (flags.weeks !== undefined) weeks = Number(flag(flags, "weeks"));
+    if (positional.length > 0 || Object.keys(flags).some((key) => key !== "json" && key !== "weeks") ||
+      (flags.json !== undefined && flags.json !== true) || !Number.isSafeInteger(weeks) || weeks < 1) {
+      process.stderr.write(RULES_USAGE);
+      return 2;
+    }
+    const report = await buildSceneReport(getCliMemoryDirectory(findProjectRoot(process.cwd())), weeks, new Date());
+    if (flags.json === true) {
+      process.stdout.write(`${JSON.stringify(report)}\n`);
+    } else {
+      process.stdout.write(formatSceneReport(report));
+    }
     return 0;
   }
   if (command === "import-rulings") {

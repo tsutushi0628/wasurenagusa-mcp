@@ -1,7 +1,7 @@
 import { judgeScenes, readSceneThreshold } from "./judge.js";
 import { loadScenes, type Scene } from "./store.js";
 
-const MAX_SCENE_TEXT_CHARACTERS = 4000;
+export const MAX_SCENE_TEXT_CHARACTERS = 4000;
 const MAX_SELECTED_SCENES = 5;
 const SCENE_STATE_PREFIXES = {
   prompt: "オーナーの発言: ",

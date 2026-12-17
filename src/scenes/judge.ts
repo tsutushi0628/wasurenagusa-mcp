@@ -11,6 +11,7 @@ const MAX_TIMEOUT_MS = 3000;
 interface JudgeOptions {
   deadlineAt: number;
   minimumTimeoutMs?: number;
+  timeoutMs?: number;
   fetchFn?: typeof fetch;
   onRequest?: () => void;
 }
@@ -33,7 +34,7 @@ function readTimeout(): number {
   return timeout;
 }
 
-async function readApiKey(signal: AbortSignal): Promise<string> {
+export async function readApiKey(signal = AbortSignal.timeout(readTimeout())): Promise<string> {
   const key = process.env.WASURENAGUSA_SCENE_JUDGE_API_KEY?.trim();
   if (key) return key;
   const keyFile = process.env.WASURENAGUSA_SCENE_JUDGE_API_KEY_FILE;
@@ -57,11 +58,11 @@ function parseProbabilities(payload: unknown, scenes: readonly Scene[]): Map<str
 export async function judgeScenes(
   state: string,
   scenes: readonly Scene[],
-  { deadlineAt, minimumTimeoutMs = 0, fetchFn = globalThis.fetch, onRequest }: JudgeOptions,
+  { deadlineAt, minimumTimeoutMs = 0, timeoutMs: timeoutLimitMs = readTimeout(), fetchFn = globalThis.fetch, onRequest }: JudgeOptions,
 ): Promise<Map<string, number> | null> {
   if (process.env.WASURENAGUSA_SCENE_JUDGE !== "jev" || scenes.length === 0 || typeof fetchFn !== "function") return null;
   const startedAt = Date.now();
-  const timeoutMs = Math.min(readTimeout(), deadlineAt - startedAt);
+  const timeoutMs = Math.min(timeoutLimitMs, deadlineAt - startedAt);
   if (timeoutMs <= minimumTimeoutMs) return null;
   const expiresAt = startedAt + timeoutMs;
 

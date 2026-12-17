@@ -21,6 +21,7 @@ describe("wasurenagusa-rules の場面コマンド", () => {
     mkdirSync(".tmp", { recursive: true });
     memoryPath = mkdtempSync(join(".tmp", "rules-scenes-"));
     vi.spyOn(configModule, "getMemoryPath").mockReturnValue(memoryPath);
+    vi.spyOn(configModule, "getCliMemoryDirectory").mockReturnValue(memoryPath);
     vi.stubEnv("WASURENAGUSA_SCENES_PATH", "");
     vi.stubEnv("WASURENAGUSA_SCENE_JUDGE", "off");
     vi.stubEnv("WASURENAGUSA_SCENE_JUDGE_URL", "");
@@ -180,6 +181,91 @@ describe("wasurenagusa-rules の場面コマンド", () => {
     expect(await main(["scene-list"])).toBe(0);
     expect(output).toBe("gcp-deploy\tGCP・デプロイ\t1\ttrue\ndisabled\t無効の場面\t2\tfalse\n");
     expect(existsSync(join(memoryPath, "memory.db"))).toBe(false);
+  });
+
+  it("scene-scoreは場面ごとの差と採点対象外の件数を出す", async () => {
+    const privatePrompt = "架空の採点依頼";
+    writeScenes([scene]);
+    writeFileSync(join(memoryPath, "scenes-regression.json"), JSON.stringify({ version: 1, cases: [
+      { text: privatePrompt, expect: ["another"], source: "manual", addedAt: "2026-12-16T00:00:00Z" },
+      { text: "gcloud", expect: [scene.id], source: "auto", addedAt: "2026-12-16T01:00:00Z" },
+    ] }));
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE", "jev");
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE_API_KEY", "synthetic-judge-key");
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async (_url, options) => {
+      if (JSON.parse(String(options?.body)).state.endsWith("gcloud")) return new Response("unavailable", { status: 503 });
+      return Response.json({ answers: { [scene.id]: { noul: 0.9 } } });
+    }));
+
+    expect(await main(["scene-score", "--json"])).toBe(0);
+    expect(JSON.parse(output)).toEqual({
+      correct: 0, missed: 1, extra: 1, skipped: 1,
+      mismatches: [{ caseNumber: 1, missed: ["another"], extra: [scene.id] }],
+    });
+    output = "";
+    expect(await main(["scene-score"])).toBe(0);
+    expect(output).toContain("正しく出た\t0\n逃した\t1\n余分\t1\n採点から外した\t1");
+    expect(output).not.toContain(privatePrompt);
+    expect(errors).toBe("");
+    expect(readdirSync(memoryPath).sort()).toEqual(["scenes-regression.json", "scenes.json"]);
+  });
+
+  it("scene-reportはJSTの月曜で区切り、ログと重複を除いた指摘を週ごとに数える", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-17T08:00:00+09:00"));
+    writeScenes([scene, { ...scene, id: "zero", title: "件数が0の場面" }]);
+    const logsPath = join(memoryPath, "logs");
+    const reportsPath = join(memoryPath, "scene-feedback");
+    mkdirSync(logsPath);
+    mkdirSync(reportsPath);
+    const log = (ts: string, kind: string) => JSON.stringify({
+      ts, kind, route: "judge", durationMs: 12, askedSceneCount: 1, emittedSceneIds: [scene.id],
+    });
+    writeFileSync(join(logsPath, "scene-judge-2026-12-13.jsonl"), log("2026-12-13T23:59:59.999+09:00", "prompt"));
+    writeFileSync(join(logsPath, "scene-judge-2026-12-14.jsonl"), [
+      "{broken", log("2026-12-13T15:00:00.000Z", "delegation"),
+      log("2026-12-14T09:00:00+09:00", "delegation"), log("2026-12-14T09:30:00+09:00", "delegation"),
+      log("2026-12-14T10:00:00+09:00", "prompt"), log("2026-12-14T10:00:00+09:00", "other"),
+    ].join("\n"));
+    const beforeMonday = { at: "2026-12-13T14:59:59.999Z", sessionId: "A", rule: "確認する", scene: "確認",
+      sceneId: scene.id, kind: "shown_not_followed", probability: 0.9 };
+    const onMonday = { ...beforeMonday, at: "2026-12-13T15:00:00.000Z", kind: "not_shown" };
+    const noScene = { ...onMonday, rule: "別の確認", sceneId: null, kind: "no_scene", probability: null };
+    const unjudged = { ...beforeMonday, sessionId: "B", sceneId: null, kind: "unjudged", probability: null };
+    const removedScene = { ...onMonday, sessionId: "C", sceneId: "removed" };
+    writeFileSync(join(reportsPath, "2026-12-15.json"), JSON.stringify({ corrections: [beforeMonday, onMonday, noScene, unjudged, removedScene] }));
+    writeFileSync(join(reportsPath, "2026-12-16.json"), JSON.stringify({ corrections: [
+      { ...onMonday, at: "2026-12-14T00:00:00.000+09:00" }, noScene, unjudged,
+    ] }));
+    writeFileSync(join(reportsPath, "2026-12-17.json"), "{broken");
+
+    expect(await main(["scene-report", "--weeks", "2", "--json"])).toBe(0);
+    expect(JSON.parse(output)).toEqual({
+      weeks: ["2026-12-07", "2026-12-14"],
+      scenes: [
+        { sceneId: scene.id, title: scene.title, weeks: [
+          { shown: 1, not_shown: 0, shown_not_followed: 1 }, { shown: 1, not_shown: 1, shown_not_followed: 0 },
+        ] },
+        { sceneId: "removed", title: "removed", weeks: [
+          { shown: 0, not_shown: 0, shown_not_followed: 0 }, { shown: 0, not_shown: 1, shown_not_followed: 0 },
+        ] },
+      ],
+      totals: [{ no_scene: 0, unjudged: 1 }, { no_scene: 1, unjudged: 0 }],
+    });
+    output = "";
+    expect(await main(["scene-report", "--weeks", "2"])).toBe(0);
+    expect(output.trimEnd().split("\n")).toEqual([
+      "出した回数 / not_shown / shown_not_followed",
+      "| 場面 | 2026-12-07 | 2026-12-14 |",
+      "| --- | --- | --- |",
+      `| ${scene.title} | 1/0/1 | 1/1/0 |`,
+      "| removed | 0/0/0 | 0/1/0 |",
+      "| no_scene / unjudged | 0/1 | 1/0 |",
+    ]);
+    output = "";
+    expect(await main(["scene-report", "--json"])).toBe(0);
+    expect(JSON.parse(output).weeks).toEqual(["2026-11-23", "2026-11-30", "2026-12-07", "2026-12-14"]);
+    expect(errors).toBe("");
   });
 
   it("入力不足・未対応の種類ではusageを出し、入力した文を返さない", async () => {

@@ -428,6 +428,26 @@ selectedSceneIds	["db-migration"]
 `scene-check` には、セッションで1回だけにする制限をかけない。`--json` を付けると、同じ中身を JSON 1行で出す。
 `scene-list` は、場面ごとに `id` と `title` と注意の行数と `enabled` を、タブ区切りで1行に出す。
 
+#### 注意が効いたかを確かめる
+
+`wasurenagusa-scene-feedback` は、前の日のセッションで記録された指摘（`correction_record` と `correction_recur`）を1件ずつ見て、次の4つに分ける。
+
+| 分け方 | 意味 | 直す所 |
+|---|---|---|
+| `not_shown` | 当たる場面はあるのに、その注意は指摘より前に出ていなかった | 場面の `applies` と `not_applies` |
+| `shown_not_followed` | 注意は出ていたのに、同じ場面で指摘を受けた | 注意の文（`notes`） |
+| `no_scene` | 当たる場面が無い | 新しい場面を足すかどうか |
+| `unjudged` | 判定役に聞けなかった | 鍵と通信 |
+
+結果は、保存先の `scene-feedback/YYYY-MM-DD.json` に書く。`--dry-run` を付けると、ファイルには書かずに結果を stdout に出す。
+`not_shown` になった指摘は、その1つ前の発言を、当たるはずの場面と組にして正解表（保存先の `scenes-regression.json`）に足す。正解表が壊れているときは、書き足さずにそのまま残す。
+正解表には発言の本文が入る。保存先ごと git の管理から外しておく。
+
+場面を書き直したら `wasurenagusa-rules scene-score` を流し、書き直す前より逃した数と余分に出た数が増えていないことを確かめる。
+`wasurenagusa-rules scene-report` の「出した回数」は、人の発言に出した分だけを数える。
+
+毎日流すには `wasurenagusa-scheduler install` を実行する。ほかの夜のジョブと一緒に、06:30 のジョブが登録される。
+
 1回ごとの記録は、保存先の `logs/scene-judge-YYYY-MM-DD.jsonl` に1行ずつ残る。1行に入るのは次のもの。
 
 - 発言か依頼文かの別
@@ -646,6 +666,9 @@ Claude Code を起動する。初回は `.wasurenagusa/` ディレクトリが�
 | `wasurenagusa-rules list [--query <語>] [--project <名前>] [--limit <件数>]` | 記録済みの規則の一覧（デフォルト: 20件） | 手動 |
 | `wasurenagusa-rules scene-check --text <文> [--kind prompt\|delegation] [--json]` | 文がどの場面に当たるかを試す | 手動 |
 | `wasurenagusa-rules scene-list` | 読み込まれた場面の一覧 | 手動 |
+| `wasurenagusa-rules scene-score [--json]` | 正解表（`scenes-regression.json`）の文を今の場面に流し、正しく出た数・逃した数・余分に出た数を出す | 手動（場面を書き直したあと） |
+| `wasurenagusa-rules scene-report [--json]` | 週ごと・場面ごとに、注意を出した回数と、指摘を受けた回数を出す | 手動 |
+| `wasurenagusa-scene-feedback [--days <日数>] [--dry-run]` | 前の日に記録された指摘を、場面の注意が出ていたかどうかで分ける（デフォルト: 1日ぶん） | 毎日 06:30（スケジューラ） |
 
 ---
 

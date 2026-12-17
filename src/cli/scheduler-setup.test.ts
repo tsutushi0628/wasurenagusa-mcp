@@ -1,15 +1,31 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { join, resolve } from "node:path";
+import { execSync } from "child_process";
+import * as schedulerFs from "fs";
+import * as schedulerOs from "os";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildAbstractionPlistXml,
   buildArchivePlistXml,
   buildGraduationPlistXml,
+  buildSceneFeedbackCrontabEntry,
+  buildSceneFeedbackPlistXml,
   buildStrengthPlistXml,
+  main,
   resolveCodexBinaryPath,
   writeAbstractionPlist,
 } from "./scheduler-setup";
+
+vi.mock("child_process", () => ({ execSync: vi.fn() }));
+vi.mock("os", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("os")>();
+  return { ...actual, homedir: vi.fn(actual.homedir), platform: vi.fn(actual.platform) };
+});
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("fs")>();
+  return { ...actual, existsSync: vi.fn(actual.existsSync) };
+});
 
 describe("会話記録アーカイブのlaunchd設定", () => {
   it("1日1回、プロジェクト内でarchiveスクリプトを実行する", () => {
@@ -141,5 +157,99 @@ describe("会話記録アーカイブのlaunchd設定", () => {
     expect(resolveCodexBinaryPath({ WASURENAGUSA_CODEX_BIN: process.execPath })).toBe(process.execPath);
     expect(() => resolveCodexBinaryPath({ WASURENAGUSA_CODEX_BIN: "codex", PATH: "" })).toThrow();
     expect(() => resolveCodexBinaryPath({ WASURENAGUSA_CODEX_BIN: "/missing/codex", PATH: "" })).toThrow();
+  });
+});
+
+describe("場面の夜間集計のスケジュール", () => {
+  let homePath: string;
+  let output: string;
+
+  beforeEach(() => {
+    schedulerFs.mkdirSync(".tmp", { recursive: true });
+    homePath = mkdtempSync(resolve(".tmp", "scene-scheduler-"));
+    output = "";
+    vi.mocked(execSync).mockReset();
+    vi.stubEnv("WASURENAGUSA_CODEX_BIN", process.execPath);
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE_API_KEY", "synthetic-scheduler-key");
+    vi.mocked(schedulerOs.homedir).mockReturnValue(homePath);
+    const existsSync = vi.mocked(schedulerFs.existsSync).getMockImplementation()!;
+    vi.mocked(schedulerFs.existsSync).mockImplementation((path) =>
+      String(path).endsWith(".js") || String(path).endsWith("archive-transcripts.mjs") || existsSync(path),
+    );
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk) => { output += String(chunk); return true; });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.mocked(schedulerOs.homedir).mockReset();
+    vi.mocked(schedulerOs.platform).mockReset();
+    vi.mocked(schedulerFs.existsSync).mockReset();
+    vi.unstubAllEnvs();
+    rmSync(homePath, { recursive: true, force: true });
+  });
+
+  it("06:30に --days 1 で起動するplistとcron行を生成する", () => {
+    const scriptPath = "/installed/a&b/dist/cli/scene-feedback.js";
+    const logPath = "/scheduler/a b/scene-feedback.log";
+    const plist = buildSceneFeedbackPlistXml("/usr/bin/node", scriptPath, logPath);
+    expect(plist).toContain("<string>com.wasurenagusa.scene-feedback</string>");
+    expect(plist).toContain("<string>/installed/a&amp;b/dist/cli/scene-feedback.js</string>\n    <string>--days</string>\n    <string>1</string>");
+    expect(plist).toContain("<key>WorkingDirectory</key>\n  <string>/installed/a&amp;b</string>");
+    expect(plist).toContain("<key>Hour</key>\n    <integer>6</integer>\n    <key>Minute</key>\n    <integer>30</integer>");
+    expect(plist).toContain("<key>StandardOutPath</key>\n  <string>/scheduler/a b/scene-feedback.log</string>");
+    expect(plist).toContain("<key>StandardErrorPath</key>\n  <string>/scheduler/a b/scene-feedback.log</string>");
+    expect(buildSceneFeedbackCrontabEntry("/usr/bin/node", scriptPath, logPath)).toBe(
+      "30 6 * * * '/usr/bin/node' '/installed/a&b/dist/cli/scene-feedback.js' --days 1 >> '/scheduler/a b/scene-feedback.log' 2>&1 # wasurenagusa-scene-feedback",
+    );
+    expect(plist).not.toContain("synthetic-scheduler-key");
+  });
+
+  it("macOSでは既設plistを置換し、load、状態表示、unloadと解除の対象にする", async () => {
+    vi.mocked(schedulerOs.platform).mockReturnValue("darwin");
+    const plistPath = join(homePath, "Library", "LaunchAgents", "com.wasurenagusa.scene-feedback.plist");
+    schedulerFs.mkdirSync(join(homePath, "Library", "LaunchAgents"), { recursive: true });
+    writeFileSync(plistPath, "previous installation");
+
+    await main("install");
+    expect(readFileSync(plistPath, "utf8")).toContain("<integer>30</integer>");
+    expect(execSync).toHaveBeenCalledWith(`launchctl unload "${plistPath}"`, { stdio: "ignore" });
+    expect(execSync).toHaveBeenCalledWith(`launchctl load "${plistPath}"`);
+    expect(output).toContain("Strength schedule: Daily at 04:00");
+    expect(output).toContain("Scene feedback schedule: Daily at 06:30");
+    output = "";
+
+    await main("status");
+    expect(output).toContain(`scene-feedback status: INSTALLED (${plistPath})`);
+    vi.mocked(execSync).mockClear();
+    await main("uninstall");
+    expect(execSync).toHaveBeenCalledWith(`launchctl unload "${plistPath}"`, { stdio: "ignore" });
+    expect(schedulerFs.existsSync(plistPath)).toBe(false);
+  });
+
+  it("Linuxではcronマーカーで置換、状態表示、解除を行い、無関係なcron行を保つ", async () => {
+    vi.mocked(schedulerOs.platform).mockReturnValue("linux");
+    const unrelated = "2 1 * * * /usr/bin/true";
+    let crontab = `${unrelated}\n45 3 * * * old # wasurenagusa-scene-feedback\n`;
+    vi.mocked(execSync).mockImplementation((command, options) => {
+      if (command === "crontab -l 2>/dev/null") return crontab;
+      if (command === "crontab -" && typeof options?.input === "string") {
+        crontab = options.input;
+        return "";
+      }
+      throw new Error("unexpected mock command");
+    });
+
+    await main("status");
+    expect(output).toContain("scene-feedback status: INSTALLED");
+    expect(output).toContain("Scene feedback schedule: Daily at 06:30 (crontab)");
+    await main("install");
+    expect(crontab.split("\n").filter((line) => line.endsWith("# wasurenagusa-scene-feedback"))).toEqual([
+      expect.stringMatching(/^30 6 \* \* \* .+scene-feedback\.js' --days 1 >> .+scene-feedback\.log' 2>&1 # wasurenagusa-scene-feedback$/u),
+    ]);
+    expect(crontab).toContain(unrelated);
+    expect(crontab).toMatch(/^0 4 \* \* \* .+strength-job\.js .+ # wasurenagusa-correction-strength$/mu);
+    expect(crontab).not.toContain("synthetic-scheduler-key");
+    await main("uninstall");
+    expect(crontab.trim()).toBe(unrelated);
   });
 });

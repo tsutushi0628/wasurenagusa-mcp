@@ -736,6 +736,31 @@ describe("context.ts: 発言への場面の注意", () => {
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 
+  it("発言ログに生のセッションIDと transcript の場所、今回より前に出した場面だけを残す", async () => {
+    const sessionId = "Review: synthetic session";
+    const transcriptPath = join(projectRoot, "synthetic-session.jsonl");
+    writeFileSync(transcriptPath, "");
+    const input = { session_id: sessionId, cwd: projectRoot, transcript_path: transcriptPath, hook_event_name: "UserPromptSubmit" };
+    const privatePrompt = "gcloud を使う架空の依頼本文";
+    const logDir = join(memoryPath, "logs");
+    expect((await runContextHook({ ...input, prompt: "keep-alive: gcloud" })).output).toBe("");
+    expect(existsSync(logDir)).toBe(false);
+    expect((await runContextHook({ ...input, prompt: privatePrompt })).output).toBe("");
+    writeScene();
+    expect((await runContextHook({ ...input, prompt: privatePrompt })).output).toBe(sceneText);
+    expect((await runContextHook({ ...input, prompt: privatePrompt })).output).toBe("");
+
+    const logName = readdirSync(logDir).find((entry) => entry.startsWith("scene-judge-"))!;
+    const contents = readFileSync(join(logDir, logName), "utf8");
+    const rows = contents.trim().split("\n").map((line) => JSON.parse(line));
+    expect(rows).toHaveLength(3);
+    for (const row of rows) expect(row).toMatchObject({ kind: "prompt", sessionId, transcriptPath });
+    expect(rows.map(({ emittedSceneIds, alreadyEmittedSceneIds }) => [emittedSceneIds, alreadyEmittedSceneIds])).toEqual([
+      [[], []], [["gcp-deploy"], []], [[], ["gcp-deploy"]],
+    ]);
+    expect(contents).not.toContain(privatePrompt);
+  });
+
   it("出力用の時間と500msを除いた残りが150msなら語の照合に戻る", async () => {
     writeScene();
     vi.stubEnv("WASURENAGUSA_SCENE_JUDGE", "jev");

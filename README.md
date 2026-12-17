@@ -311,6 +311,9 @@ Launch Claude Code. That's it.
 | `wasurenagusa-rules list [--query <words>] [--project <name>] [--limit <count>]` | List recorded rules (default: 20) | Manual |
 | `wasurenagusa-rules scene-check --text <text> [--kind prompt\|delegation] [--json]` | Try which scenes a text falls under | Manual |
 | `wasurenagusa-rules scene-list` | List the loaded scenes | Manual |
+| `wasurenagusa-rules scene-score [--json]` | Run the texts in the answer table (`scenes-regression.json`) against the current scenes and print how many were correct, missed, or extra | Manual (after editing scenes) |
+| `wasurenagusa-rules scene-report [--json]` | Print, per week and per scene, how often its notes were shown and how often a correction was recorded | Manual |
+| `wasurenagusa-scene-feedback [--days <count>] [--dry-run]` | Sort the corrections recorded on the previous day by whether a scene's notes had been shown (default: 1 day) | Daily at 06:30 (scheduler) |
 
 ---
 
@@ -624,6 +627,26 @@ Each following line is one scene's result: the probability for `judge`, or wheth
 The last line lists the `id`s of the scenes whose notes would be injected.
 `scene-check` does not apply the once-per-session limit. With `--json`, it prints the same content as one line of JSON.
 `scene-list` prints each scene's `id`, `title`, number of notes, and `enabled`, separated by tabs.
+
+#### Checking whether the notes worked
+
+`wasurenagusa-scene-feedback` looks at each correction recorded in the previous day's sessions (`correction_record` and `correction_recur`) and sorts it into one of four kinds.
+
+| Kind | Meaning | What to fix |
+|---|---|---|
+| `not_shown` | A scene fits, but its notes had not been shown before the correction | The scene's `applies` and `not_applies` |
+| `shown_not_followed` | The notes had been shown, and a correction came in the same scene anyway | The wording of `notes` |
+| `no_scene` | No scene fits | Whether to add a scene |
+| `unjudged` | The judge could not be reached | The key and the network |
+
+The result is written to `scene-feedback/YYYY-MM-DD.json` under the memory directory. With `--dry-run`, nothing is written and the result is printed to stdout.
+For each `not_shown` correction, the user message just before it is added to the answer table (`scenes-regression.json` under the memory directory), paired with the scene that should have fired. If the answer table is broken, it is left as it is and nothing is added.
+The answer table holds the text of user messages. Keep the memory directory out of git.
+
+After editing scenes, run `wasurenagusa-rules scene-score` and check that the missed and extra counts have not gone up.
+The "shown" count in `wasurenagusa-rules scene-report` counts only notes shown on user messages.
+
+To run it every day, run `wasurenagusa-scheduler install`. It registers the 06:30 job together with the other nightly jobs.
 
 Each run is logged as one line in `logs/scene-judge-YYYY-MM-DD.jsonl` under the memory directory. Each line holds:
 

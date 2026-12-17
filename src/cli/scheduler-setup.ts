@@ -24,11 +24,18 @@ const STRENGTH_PLIST_FILENAME = `${STRENGTH_PLIST_LABEL}.plist`;
 const ABSTRACTION_PLIST_LABEL = "com.wasurenagusa.correction-abstraction";
 const GRADUATION_PLIST_LABEL = "com.wasurenagusa.correction-graduation";
 const GRADUATION_PLIST_FILENAME = "com.wasurenagusa.correction-graduation.plist";
+const SCENE_FEEDBACK_PLIST_LABEL = "com.wasurenagusa.scene-feedback";
+const SCENE_FEEDBACK_PLIST_FILENAME = `${SCENE_FEEDBACK_PLIST_LABEL}.plist`;
 const ABSTRACTION_PLIST_FILENAME = `${ABSTRACTION_PLIST_LABEL}.plist`;
 const CRONTAB_MARKER = "# wasurenagusa-consolidate-all";
 const STRENGTH_CRONTAB_MARKER = "# wasurenagusa-correction-strength";
 const ABSTRACTION_CRONTAB_MARKER = "# wasurenagusa-correction-abstraction";
 const GRADUATION_CRONTAB_MARKER = "# wasurenagusa-correction-graduation";
+const SCENE_FEEDBACK_CRONTAB_MARKER = "# wasurenagusa-scene-feedback";
+const SCENE_FEEDBACK_HOUR = 6;
+const SCENE_FEEDBACK_MINUTE = 30;
+const SCENE_FEEDBACK_DAYS = 1;
+const SCENE_FEEDBACK_SCHEDULE = `Scene feedback schedule: Daily at ${String(SCENE_FEEDBACK_HOUR).padStart(2, "0")}:${SCENE_FEEDBACK_MINUTE}`;
 
 function log(message: string): void {
   process.stderr.write(message + "\n");
@@ -54,12 +61,20 @@ function getGraduationPlistPath(): string {
   return join(homedir(), "Library", "LaunchAgents", GRADUATION_PLIST_FILENAME);
 }
 
+function getSceneFeedbackPlistPath(): string {
+  return join(homedir(), "Library", "LaunchAgents", SCENE_FEEDBACK_PLIST_FILENAME);
+}
+
 function getLogDir(): string {
   return join(homedir(), ".wasurenagusa", "scheduler", "logs");
 }
 
 function getLogPath(): string {
   return join(getLogDir(), "consolidate-all.log");
+}
+
+function getSceneFeedbackLogPath(): string {
+  return join(getLogDir(), "scene-feedback.log");
 }
 
 function getConsolidateAllJsPath(): string {
@@ -90,6 +105,10 @@ function getAbstractionJobPath(): string {
 function getGraduationJobPath(): string {
   const __filename = fileURLToPath(import.meta.url);
   return join(dirname(__filename), "graduation-export.js");
+}
+
+function getSceneFeedbackJobPath(): string {
+  return join(dirname(fileURLToPath(import.meta.url)), "scene-feedback.js");
 }
 
 export function resolveCodexBinaryPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -199,6 +218,38 @@ export function buildStrengthPlistXml(
     <integer>4</integer>
     <key>Minute</key>
     <integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>${escapeXml(logPath)}</string>
+  <key>StandardErrorPath</key>
+  <string>${escapeXml(logPath)}</string>
+</dict>
+</plist>`;
+}
+
+export function buildSceneFeedbackPlistXml(nodePath: string, scriptPath: string, logPath: string): string {
+  const workingDirectory = resolve(dirname(scriptPath), "..", "..");
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${escapeXml(SCENE_FEEDBACK_PLIST_LABEL)}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${escapeXml(nodePath)}</string>
+    <string>${escapeXml(scriptPath)}</string>
+    <string>--days</string>
+    <string>${SCENE_FEEDBACK_DAYS}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${escapeXml(workingDirectory)}</string>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>${SCENE_FEEDBACK_HOUR}</integer>
+    <key>Minute</key>
+    <integer>${SCENE_FEEDBACK_MINUTE}</integer>
   </dict>
   <key>StandardOutPath</key>
   <string>${escapeXml(logPath)}</string>
@@ -418,6 +469,11 @@ async function installMacOS(): Promise<void> {
     log("ERROR: graduation-export.js not found at " + graduationScriptPath);
     process.exit(1);
   }
+  const sceneFeedbackScriptPath = getSceneFeedbackJobPath();
+  if (!existsSync(sceneFeedbackScriptPath)) {
+    log(`ERROR: scene-feedback.js not found at ${sceneFeedbackScriptPath}`);
+    process.exit(1);
+  }
   const codexPath = resolveCodexBinaryPath();
   const quotaCommand = resolveAbstractionQuotaCommand();
 
@@ -544,6 +600,22 @@ async function installMacOS(): Promise<void> {
     log(`Plist was written to ${abstractionPlistPath}. You may need to load it manually.`);
   }
 
+  const sceneFeedbackPlistPath = getSceneFeedbackPlistPath();
+  if (existsSync(sceneFeedbackPlistPath)) {
+    try {
+      execSync(`launchctl unload "${sceneFeedbackPlistPath}"`, { stdio: "ignore" });
+    } catch {
+    }
+  }
+  await writeFile(sceneFeedbackPlistPath, buildSceneFeedbackPlistXml(nodePath, sceneFeedbackScriptPath, getSceneFeedbackLogPath()), "utf-8");
+  try {
+    execSync(`launchctl load "${sceneFeedbackPlistPath}"`);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log(`WARNING: launchctl load failed: ${message}`);
+    log(`Plist was written to ${sceneFeedbackPlistPath}. You may need to load it manually.`);
+  }
+
   log(`Installed: ${plistPath}`);
   log(`Schedule: Daily at 02:00`);
   log(`Installed archive job: ${archivePlistPath}`);
@@ -553,6 +625,8 @@ async function installMacOS(): Promise<void> {
   log(`Installed abstraction job: ${abstractionPlistPath}`);
   log(`Abstraction schedule: Daily at 05:00`);
   log(`Log: ${logPath}`);
+  log(`Installed scene feedback job: ${sceneFeedbackPlistPath}`);
+  log(SCENE_FEEDBACK_SCHEDULE);
 }
 
 async function uninstallMacOS(): Promise<void> {
@@ -562,6 +636,7 @@ async function uninstallMacOS(): Promise<void> {
     getStrengthPlistPath(),
     getAbstractionPlistPath(),
     getGraduationPlistPath(),
+    getSceneFeedbackPlistPath(),
   ];
   if (!plistPaths.some((plistPath) => existsSync(plistPath))) {
     log("Not installed (plist not found).");
@@ -593,6 +668,7 @@ async function statusMacOS(): Promise<void> {
     ["correction-strength", strengthPlistPath],
     ["correction-abstraction", abstractionPlistPath],
     ["correction-graduation", graduationPlistPath],
+    ["scene-feedback", getSceneFeedbackPlistPath()],
   ] as const) {
     log(`${label} status: ${existsSync(path) ? `INSTALLED (${path})` : "NOT installed"}`);
   }
@@ -655,6 +731,10 @@ function getGraduationCrontabEntry(): string {
     " 2>&1 " + GRADUATION_CRONTAB_MARKER;
 }
 
+export function buildSceneFeedbackCrontabEntry(nodePath: string, scriptPath: string, logPath: string): string {
+  return `${SCENE_FEEDBACK_MINUTE} ${SCENE_FEEDBACK_HOUR} * * * ${shellQuote(nodePath)} ${shellQuote(scriptPath)} --days ${SCENE_FEEDBACK_DAYS} >> ${shellQuote(logPath)} 2>&1 ${SCENE_FEEDBACK_CRONTAB_MARKER}`;
+}
+
 function getCurrentCrontab(): string {
   try {
     return execSync("crontab -l 2>/dev/null", { encoding: "utf-8" });
@@ -685,6 +765,11 @@ async function installLinux(): Promise<void> {
     log(`ERROR: abstract-principles.js not found at ${abstractionScriptPath}`);
     process.exit(1);
   }
+  const sceneFeedbackScriptPath = getSceneFeedbackJobPath();
+  if (!existsSync(sceneFeedbackScriptPath)) {
+    log(`ERROR: scene-feedback.js not found at ${sceneFeedbackScriptPath}`);
+    process.exit(1);
+  }
   const codexPath = resolveCodexBinaryPath();
   const quotaCommand = resolveAbstractionQuotaCommand();
 
@@ -698,11 +783,12 @@ async function installLinux(): Promise<void> {
   const lines = currentCrontab.split("\n");
   const filtered = lines.filter((line) => !line.includes(CRONTAB_MARKER)
     && !line.includes(STRENGTH_CRONTAB_MARKER) && !line.includes(ABSTRACTION_CRONTAB_MARKER)
-    && !line.includes(GRADUATION_CRONTAB_MARKER));
+    && !line.includes(GRADUATION_CRONTAB_MARKER) && !line.includes(SCENE_FEEDBACK_CRONTAB_MARKER));
   filtered.push(getCrontabEntry());
   filtered.push(getStrengthCrontabEntry());
   filtered.push(getAbstractionCrontabEntry(codexPath, quotaCommand));
   filtered.push(getGraduationCrontabEntry());
+  filtered.push(buildSceneFeedbackCrontabEntry(process.execPath, sceneFeedbackScriptPath, getSceneFeedbackLogPath()));
 
   // 末尾の空行を1つだけ残す
   const newCrontab = filtered.filter((line, i) => {
@@ -718,6 +804,7 @@ async function installLinux(): Promise<void> {
   log("Abstraction schedule: Daily at 05:00");
   log("Graduation schedule: Daily at 06:00");
   log(`Log: ${getLogPath()}`);
+  log(SCENE_FEEDBACK_SCHEDULE);
 }
 
 async function uninstallLinux(): Promise<void> {
@@ -725,7 +812,7 @@ async function uninstallLinux(): Promise<void> {
 
   if (!currentCrontab.includes(CRONTAB_MARKER) && !currentCrontab.includes(STRENGTH_CRONTAB_MARKER)
     && !currentCrontab.includes(ABSTRACTION_CRONTAB_MARKER)
-    && !currentCrontab.includes(GRADUATION_CRONTAB_MARKER)) {
+    && !currentCrontab.includes(GRADUATION_CRONTAB_MARKER) && !currentCrontab.includes(SCENE_FEEDBACK_CRONTAB_MARKER)) {
     log("Not installed (crontab entry not found).");
     return;
   }
@@ -733,7 +820,7 @@ async function uninstallLinux(): Promise<void> {
   const lines = currentCrontab.split("\n");
   const filtered = lines.filter((line) => !line.includes(CRONTAB_MARKER)
     && !line.includes(STRENGTH_CRONTAB_MARKER) && !line.includes(ABSTRACTION_CRONTAB_MARKER)
-    && !line.includes(GRADUATION_CRONTAB_MARKER));
+    && !line.includes(GRADUATION_CRONTAB_MARKER) && !line.includes(SCENE_FEEDBACK_CRONTAB_MARKER));
   const newCrontab = filtered.join("\n");
 
   execSync("crontab -", { input: newCrontab });
@@ -746,8 +833,9 @@ async function statusLinux(): Promise<void> {
   const strengthInstalled = currentCrontab.includes(STRENGTH_CRONTAB_MARKER);
   const abstractionInstalled = currentCrontab.includes(ABSTRACTION_CRONTAB_MARKER);
   const graduationInstalled = currentCrontab.includes(GRADUATION_CRONTAB_MARKER);
+  const sceneFeedbackInstalled = currentCrontab.includes(SCENE_FEEDBACK_CRONTAB_MARKER);
 
-  if (!consolidateInstalled && !strengthInstalled && !abstractionInstalled && !graduationInstalled) {
+  if (!consolidateInstalled && !strengthInstalled && !abstractionInstalled && !graduationInstalled && !sceneFeedbackInstalled) {
     log("Status: NOT installed");
     return;
   }
@@ -760,6 +848,8 @@ async function statusLinux(): Promise<void> {
   log("correction-graduation status: " + (graduationInstalled ? "INSTALLED" : "NOT installed"));
   if (abstractionInstalled) log("Abstraction schedule: Daily at 05:00 (crontab)");
   if (graduationInstalled) log("Graduation schedule: Daily at 06:00 (crontab)");
+  log(`scene-feedback status: ${sceneFeedbackInstalled ? "INSTALLED" : "NOT installed"}`);
+  if (sceneFeedbackInstalled) log(`${SCENE_FEEDBACK_SCHEDULE} (crontab)`);
 
   const logPath = getLogPath();
   if (existsSync(logPath)) {
@@ -779,9 +869,7 @@ async function statusLinux(): Promise<void> {
 // Main
 // ============================
 
-async function main(): Promise<void> {
-  const command = process.argv[2];
-
+export async function main(command: string | undefined = process.argv[2]): Promise<void> {
   if (!command) {
     log("Usage: wasurenagusa-scheduler <install|uninstall|status>");
     process.exit(1);
