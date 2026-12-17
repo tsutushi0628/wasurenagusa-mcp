@@ -144,9 +144,12 @@ export async function appendRegressionCases(
 export async function scoreRegressionCases(memoryPath: string): Promise<SceneRegressionScore> {
   const score: SceneRegressionScore = { correct: 0, missed: 0, extra: 0, skipped: 0, mismatches: [] };
   const cases = await readRegressionRows(join(memoryPath, REGRESSION_FILENAME));
-  if (!cases) return score;
+  if (!cases) throw new Error(`Invalid ${REGRESSION_FILENAME}`);
   for (const [index, entry] of cases.entries()) {
-    if (!isRegressionCase(entry)) continue;
+    if (!isRegressionCase(entry)) {
+      score.skipped += 1;
+      continue;
+    }
     const selection = await selectScenes({ memoryPath, text: entry.text, kind: "prompt", deadlineAt: Infinity });
     if (selection.route === "fallback") {
       score.skipped += 1;

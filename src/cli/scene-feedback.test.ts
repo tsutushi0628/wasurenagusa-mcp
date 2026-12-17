@@ -41,6 +41,7 @@ describe("wasurenagusa-scene-feedback", () => {
   beforeEach(() => {
     mkdirSync(".tmp", { recursive: true });
     memoryPath = mkdtempSync(join(".tmp", "scene-feedback-"));
+    vi.spyOn(configModule, "getMemoryPath").mockReturnValue(memoryPath);
     vi.spyOn(configModule, "getCliMemoryDirectory").mockReturnValue(memoryPath);
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(`${outputDay}T06:30:00+09:00`));
@@ -103,6 +104,57 @@ describe("wasurenagusa-scene-feedback", () => {
     writeLog([selection("not-shown", path)]);
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ answers: { x: { noul: 0.9 } } })));
   }
+
+  it("場面と同じ保存先でログを読み夜の採点結果を書く", async () => {
+    vi.mocked(configModule.getCliMemoryDirectory).mockReturnValue(join(memoryPath, "legacy-store"));
+    prepareNotShown();
+
+    expect(await main([])).toBe(0);
+    expect(JSON.parse(readFileSync(resultPath, "utf8")).counts.not_shown).toBe(1);
+    expect(existsSync(join(memoryPath, "legacy-store"))).toBe(false);
+  });
+
+  it.each([
+    { label: "指摘の発言より前", shownTime: "09:59:59.999", kind: "shown_not_followed", name: "correction_record" },
+    { label: "指摘の発言と同時", shownTime: "10:00:00.000", kind: "not_shown", name: "correction_record" },
+    { label: "指摘の発言より後で呼び出しより前", shownTime: "10:00:01.000", kind: "not_shown", name: "correction_recur" },
+  ])("注意が $label に出たとき $kind と判定する", async ({ shownTime, kind, name }) => {
+    const path = transcript("correction-turn", [
+      human(`${targetDay}T09:55:00+09:00`, previousPrompt),
+      human(shownAt, "指摘をした発言"),
+      tool(correctedAt, [{ name, input: { rule, scene, query: rule, quote: ownerQuote } }]),
+    ]);
+    writeLog([selection("correction-turn", path, { ts: `${targetDay}T${shownTime}+09:00`, emittedSceneIds: ["x"] })]);
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({ answers: { x: { noul: 0.9 } } })));
+
+    expect(await main([])).toBe(0);
+    expect(JSON.parse(readFileSync(resultPath, "utf8")).corrections).toEqual([
+      expect.objectContaining({ at: correctedAt, sessionId: "correction-turn", kind }),
+    ]);
+    if (kind === "not_shown") {
+      expect(JSON.parse(readFileSync(tablePath, "utf8")).cases).toEqual([expect.objectContaining({ text: previousPrompt })]);
+    } else {
+      expect(existsSync(tablePath)).toBe(false);
+    }
+  });
+
+  it("別のターンで同じ発言が続くときも直前の発言時刻を使う", async () => {
+    const repeated = "設定を照合してから実行して";
+    const sessionId = "repeated-correction-prompt";
+    const path = transcript(sessionId, [
+      human(`${targetDay}T09:55:00+09:00`, repeated),
+      { type: "assistant", timestamp: `${targetDay}T09:57:00+09:00`, message: { role: "assistant", content: [{ type: "text", text: "実行しました" }] } },
+      human(shownAt, repeated), ordinaryCorrection(),
+    ]);
+    writeLog([selection(sessionId, path, { ts: `${targetDay}T09:56:00+09:00`, emittedSceneIds: ["x"] })]);
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({ answers: { x: { noul: 0.9 } } })));
+
+    expect(await main([])).toBe(0);
+    expect(JSON.parse(readFileSync(resultPath, "utf8")).corrections).toEqual([
+      expect.objectContaining({ sessionId, kind: "shown_not_followed" }),
+    ]);
+    expect(existsSync(tablePath)).toBe(false);
+  });
 
   it("指摘より前の出力だけを使い、4分類と読めなかったセッションを保存する", async () => {
     const previous = "前の架空の依頼\n続き";
@@ -327,7 +379,7 @@ describe("wasurenagusa-scene-feedback", () => {
     const afterMidnight = `${targetDay}T00:03:00+09:00`;
     const morning = `${targetDay}T09:00:00+09:00`;
     const path = transcript("midnight", [
-      human(`${previousDay}T23:55:00+09:00`, previousPrompt), human(beforeMidnight, "前日から続く発言"),
+      human(`${previousDay}T23:55:00+09:00`, previousPrompt), human(`${previousDay}T23:58:30+09:00`, "前日から続く発言"),
       ordinaryCorrection(`${previousDay}T23:59:00+09:00`), ordinaryCorrection(afterMidnight), human(morning, "翌朝の発言"),
     ]);
     writeLog([selection("midnight", path, { ts: beforeMidnight, emittedSceneIds: ["x"] })],
@@ -412,6 +464,21 @@ describe("wasurenagusa-scene-feedback", () => {
     expect(`${saved}${stdout}${stderr}`).not.toContain(quote);
   });
 
+  it("夜の採点で判定役に送る原文・次回の行動・場面の鍵を伏せる", async () => {
+    const syntheticKey = `sk-${"Example".repeat(5)}`;
+    const path = transcript("redacted-state", [tool(correctedAt, [
+      { name: "correction_record", input: { quote: `架空の指摘 ${syntheticKey}`, rule: `再確認 ${syntheticKey}`, scene: `照合 ${syntheticKey}` } },
+    ])]);
+    writeLog([selection("redacted-state", path)]);
+    const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ answers: { x: { noul: 0.9 } } }));
+    vi.stubGlobal("fetch", fetchFn);
+
+    expect(await main([])).toBe(0);
+    const body = String(fetchFn.mock.calls[0][1]?.body);
+    expect(JSON.parse(body).state).toBe("オーナーの指摘: 架空の指摘 [REDACTED]\n次回の行動: 再確認 [REDACTED]\n場面: 照合 [REDACTED]");
+    expect(`${body}${readFileSync(resultPath, "utf8")}${stdout}${stderr}`).not.toContain(syntheticKey);
+  });
+
   it("鍵ファイルから判定役へ渡した鍵も保存・出力から除く", async () => {
     const keyPath = join(memoryPath, "judge-key");
     writeFileSync(keyPath, judgeKey + "\n");
@@ -426,6 +493,7 @@ describe("wasurenagusa-scene-feedback", () => {
 
     expect(await main([])).toBe(0);
     expect(fetchFn.mock.calls[0][1]?.headers).toMatchObject({ Authorization: `Bearer ${judgeKey}` });
+    expect(JSON.parse(String(fetchFn.mock.calls[0][1]?.body)).state).toContain("照合する値 [REDACTED]");
     expect(JSON.parse(readFileSync(resultPath, "utf8")).corrections[0]).toMatchObject({
       kind: "no_scene", rule: "照合する値 [REDACTED]", scene,
     });

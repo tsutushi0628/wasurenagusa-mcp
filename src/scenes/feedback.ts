@@ -1,7 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { isAutomatedPrompt } from "../corrections/events.js";
-import { transcriptHasExplicitRecord } from "../corrections/explicit.js";
 import { generateJstDatePart, generateJstTimestamp } from "../utils/operation-logger.js";
 import { redactSensitive } from "../utils/redact-sensitive-data.js";
 import { readSceneJsonLines, sceneRecord, SCENE_FEEDBACK_DIRECTORY, writeSceneJson } from "./files.js";
@@ -29,7 +28,7 @@ interface SceneFeedbackCorrection {
 
 interface TranscriptCorrection {
   at: string;
-  time: number;
+  promptTime: number;
   rule: string;
   scene: string;
   state: string;
@@ -92,11 +91,11 @@ function readHumanPrompt(row: Record<string, unknown>): string {
   return text;
 }
 
-function precedingPrompts(prompts: readonly TranscriptPrompt[], time: number): string[] {
-  const preceding: string[] = [];
+function precedingPrompts(prompts: readonly TranscriptPrompt[], time: number): TranscriptPrompt[] {
+  const preceding: TranscriptPrompt[] = [];
   for (let index = prompts.length - 1; index >= 0; index -= 1) {
-    if (prompts[index].time >= time) continue;
-    preceding.push(prompts[index].text);
+    if (prompts[index].time > time) continue;
+    preceding.push(prompts[index]);
     if (preceding.length === 2) break;
   }
   return preceding;
@@ -108,15 +107,20 @@ async function readTranscriptCorrections(
   const corrections: TranscriptCorrection[] = [];
   const prompts: TranscriptPrompt[] = [];
   const seenToolIds = new Set<string>();
+  let lastPromptText = "";
   for await (const entry of readSceneJsonLines(path)) {
     const at = entry.timestamp;
     if (typeof at !== "string") continue;
     const time = Date.parse(at);
     if (!Number.isFinite(time) || time >= until) continue;
     const text = readHumanPrompt(entry);
-    if (text && text !== prompts.at(-1)?.text) {
+    if (text && text !== lastPromptText) {
       if (prompts.length === 2) prompts.shift();
       prompts.push({ time, text });
+      lastPromptText = text;
+    }
+    if ((entry.type === "assistant" || entry.type === "tool_use") && entry.isSidechain !== true && entry.isMeta !== true) {
+      lastPromptText = "";
     }
     if (time < since) continue;
     let content = sceneRecord(entry.message)?.content;
@@ -125,8 +129,9 @@ async function readTranscriptCorrections(
     for (const value of content) {
       const block = sceneRecord(value);
       if (typeof block?.name !== "string") continue;
-      const record = { entry: { message: { content: [block] } } };
-      if (!transcriptHasExplicitRecord([record], -1, [0])) continue;
+      // corrections/explicit.ts の transcriptHasExplicitRecord と同じ見分け方。
+      // 夜のジョブから memories を書き換えるモジュールを読み込まないよう、ここに持つ。
+      if (block.type !== "tool_use" || !/correction_(record|recur)$/u.test(block.name)) continue;
       if (typeof block.id === "string" && block.id.length > 0) {
         if (seenToolIds.has(block.id)) continue;
         seenToolIds.add(block.id);
@@ -140,9 +145,12 @@ async function readTranscriptCorrections(
         rule = toolText(input?.rule);
         scene = toolText(input?.scene);
       }
-      const [currentPrompt, previousPrompt] = precedingPrompts(prompts, time);
+      const [currentPrompt, previousPromptEntry] = precedingPrompts(prompts, time);
+      let promptTime = time;
+      if (currentPrompt) promptTime = currentPrompt.time;
+      const previousPrompt = previousPromptEntry?.text;
       const quote = toolText(input?.quote);
-      const privateTexts = [quote, currentPrompt, previousPrompt, judgeKey]
+      const privateTexts = [quote, currentPrompt?.text, previousPrompt, judgeKey]
         .filter((value): value is string => typeof value === "string" && value.length > 0)
         .sort((left, right) => right.length - left.length);
       let regressionPrompt: string | undefined;
@@ -151,21 +159,23 @@ async function readTranscriptCorrections(
         regressionPrompt = previousPrompt;
       }
       corrections.push({
-        at, time, rule: feedbackText(rule, privateTexts), scene: feedbackText(scene, privateTexts),
-        state: correctionState(quote, rule, scene), regressionPrompt,
+        at, promptTime, rule: feedbackText(rule, privateTexts), scene: feedbackText(scene, privateTexts),
+        state: correctionState(quote, rule, scene, judgeKey), regressionPrompt,
       });
     }
   }
   return corrections;
 }
 
-function correctionState(quote: string, rule: string, scene: string): string {
+function correctionState(quote: string, rule: string, scene: string, judgeKey: string | undefined): string {
   const lines: string[] = [];
   if (quote) lines.push(`オーナーの指摘: ${quote}`);
   if (rule) lines.push(`次回の行動: ${rule}`);
   if (scene) lines.push(`場面: ${scene}`);
+  const privateTexts: string[] = [];
+  if (judgeKey) privateTexts.push(judgeKey);
   const characters: string[] = [];
-  for (const character of lines.join("\n")) {
+  for (const character of feedbackText(lines.join("\n"), privateTexts)) {
     if (characters.length === MAX_SCENE_TEXT_CHARACTERS) break;
     characters.push(character);
   }
@@ -187,7 +197,7 @@ async function classifyCorrection(
   correction: TranscriptCorrection, sessionId: string, firstEmission: ReadonlyMap<string, number>,
   scenes: readonly Scene[], threshold: number,
 ): Promise<SceneFeedbackCorrection> {
-  const { at, time, rule, scene, state } = correction;
+  const { at, promptTime, rule, scene, state } = correction;
   const result: SceneFeedbackCorrection = { at, sessionId, sceneId: null, kind: "no_scene", probability: null, rule, scene };
   if (scenes.length === 0) return result;
   const probabilities = await judgeFeedbackCorrection(state, scenes);
@@ -202,7 +212,7 @@ async function classifyCorrection(
   }
   if (result.sceneId !== null) {
     const shownAt = firstEmission.get(result.sceneId);
-    if (shownAt !== undefined && shownAt < time) {
+    if (shownAt !== undefined && shownAt < promptTime) {
       result.kind = "shown_not_followed";
     } else {
       result.kind = "not_shown";

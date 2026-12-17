@@ -9,7 +9,7 @@
 import { readFileSync } from "fs";
 import { basename, join } from "path";
 import { SQLiteStorage } from "../storage/sqlite.js";
-import { config, getCliMemoryDirectory, getMemoryPath } from "../config.js";
+import { config, getMemoryPath } from "../config.js";
 import { countExplicitRules, recordExplicitRule, renderRulesForSubagent, findExplicitRules } from "../corrections/explicit.js";
 import { logSceneSelection } from "../scenes/log.js";
 import { scoreRegressionCases } from "../scenes/regression.js";
@@ -168,7 +168,13 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       process.stderr.write(RULES_USAGE);
       return 2;
     }
-    const score = await scoreRegressionCases(getCliMemoryDirectory(findProjectRoot(process.cwd())));
+    let score: Awaited<ReturnType<typeof scoreRegressionCases>>;
+    try {
+      score = await scoreRegressionCases(getMemoryPath(findProjectRoot(process.cwd())));
+    } catch {
+      process.stderr.write(`[${command}] 実行失敗\n`);
+      return 1;
+    }
     if (flags.json === true) {
       process.stdout.write(`${JSON.stringify(score)}\n`);
     } else {
@@ -189,7 +195,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       process.stderr.write(RULES_USAGE);
       return 2;
     }
-    const report = await buildSceneReport(getCliMemoryDirectory(findProjectRoot(process.cwd())), weeks, new Date());
+    const report = await buildSceneReport(getMemoryPath(findProjectRoot(process.cwd())), weeks, new Date());
     if (flags.json === true) {
       process.stdout.write(`${JSON.stringify(report)}\n`);
     } else {

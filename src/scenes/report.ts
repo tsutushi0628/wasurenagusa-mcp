@@ -38,7 +38,7 @@ export async function buildSceneReport(memoryPath: string, weekCount: number, no
     counts[week][kind] += 1;
   };
   for await (const row of readSceneSelections(memoryPath, since, until)) {
-    if (row.kind !== "prompt") continue;
+    if (row.kind !== "prompt" || row.sessionId === undefined) continue;
     const week = Math.floor((row.at - since) / WEEK_MS);
     for (const sceneId of new Set(row.emittedSceneIds)) count(sceneId, week, "shown");
   }

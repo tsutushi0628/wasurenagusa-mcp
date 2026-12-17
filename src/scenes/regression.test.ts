@@ -51,7 +51,7 @@ describe("scenes-regression.json", () => {
     const fetchFn = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ answers: { x: { noul: 0.9 } } }));
     vi.stubGlobal("fetch", fetchFn);
 
-    expect(await scoreRegressionCases(memoryPath)).toEqual({ correct: 100, missed: 0, extra: 0, skipped: 0, mismatches: [] });
+    expect(await scoreRegressionCases(memoryPath)).toEqual({ correct: 100, missed: 0, extra: 0, skipped: 1, mismatches: [] });
     expect(fetchFn.mock.calls.map(([, options]) => JSON.parse(String(options?.body)).state)).toEqual(
       cases.map(({ text }) => `オーナーの発言: ${text}`),
     );

@@ -382,6 +382,11 @@ SessionStart と PreCompact のフックがその記録を消すので、セッ�
 
 場面の `title` と `keywords` と `notes` は送らない。`scene-check` で試した文も、同じように送られる。
 
+次の2つも、同じ判定役に文を送る。
+
+- `wasurenagusa-scene-feedback`（夜の採点）: 記録された指摘1件ごとに、指摘の原文と、次回の行動と、場面の1行を送る。送る前に、鍵の形をした文字列は `[REDACTED]` に置き換える
+- `wasurenagusa-rules scene-score`: 正解表に入っている文を1件ずつ送る
+
 #### 判定役の鍵
 
 鍵はリポジトリに入れない。置き方は次のどちらか。
@@ -455,6 +460,9 @@ selectedSceneIds	["db-migration"]
 - かかった時間
 - 判定役に聞いた場面の数
 - 出した場面の `id`
+- 発言の行だけ: セッションの ID、transcript のパス、そのセッションで出し済みだった場面の `id`
+
+発言や依頼文の本文は、この記録に入らない。
 
 ---
 

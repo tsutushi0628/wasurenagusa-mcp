@@ -314,6 +314,7 @@ describe("context.ts: stdout と訂正注入台帳", () => {
     });
 
     expect(result.status).toBe("emitted");
+    expect(result.writeSucceeded).toBe(true);
     expect(order).toEqual(["stdout", "ledger"]);
     expect(writtenOutput).toContain("合成fixtureでは条件を保つ");
   });
@@ -345,6 +346,7 @@ describe("context.ts: stdout と訂正注入台帳", () => {
     });
 
     expect(result.status).toBe("write_failed");
+    expect(result.writeSucceeded).toBe(false);
     expect(order).toEqual(["stdout"]);
   });
 
@@ -373,6 +375,7 @@ describe("context.ts: stdout と訂正注入台帳", () => {
     });
 
     expect(result.status).toBe("ledger_unknown");
+    expect(result.writeSucceeded).toBe(true);
     stdout.destroy();
   });
 
@@ -408,6 +411,7 @@ describe("context.ts: stdout と訂正注入台帳", () => {
 
       expect(result.status).toBe("timeout");
       expect(result.writeAttempted).toBe(true);
+      expect(result.writeSucceeded).toBe(false);
       expect(callbackReached).not.toHaveBeenCalled();
       expect(storage.runCorrectionTransaction).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(CONTEXT_HOOK_OUTPUT_RESERVE_MS + 1);
@@ -436,6 +440,7 @@ describe("context.ts: stdout と訂正注入台帳", () => {
     });
 
     expect(result.status).toBe("timeout");
+    expect(result.writeSucceeded).toBe(false);
     expect(write).not.toHaveBeenCalled();
     expect(storage.runCorrectionTransaction).not.toHaveBeenCalled();
   });

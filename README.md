@@ -583,6 +583,11 @@ With the judge set to `jev`, the following is sent to the judge API (default: `h
 
 A scene's `title`, `keywords`, and `notes` are not sent. Text you try with `scene-check` is sent the same way.
 
+Two more commands send text to the same judge:
+
+- `wasurenagusa-scene-feedback` (the nightly check): for each recorded correction, it sends the original words, the rule, and the one-line situation. Strings that look like keys are replaced with `[REDACTED]` before sending
+- `wasurenagusa-rules scene-score`: it sends each text in the answer table
+
 #### Judge API key
 
 Keep the key out of your repository. Use one of these:
@@ -656,6 +661,9 @@ Each run is logged as one line in `logs/scene-judge-YYYY-MM-DD.jsonl` under the 
 - The time taken
 - The number of scenes sent to the judge
 - The `id`s of the scenes shown
+- User-message lines only: the session ID, the transcript path, and the `id`s of scenes already shown in that session
+
+The text of the message or request is not logged.
 
 ---
 

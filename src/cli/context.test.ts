@@ -390,10 +390,19 @@ describe("context.ts: getSuccessContent (F4)", () => {
 
 describe("context.ts: hook失敗時のstderr", () => {
   let originalStdin: PropertyDescriptor | undefined;
+  let projectRoot: string;
+
+  beforeEach(() => {
+    const temporaryRoot = join(process.cwd(), ".tmp");
+    mkdirSync(temporaryRoot, { recursive: true });
+    projectRoot = mkdtempSync(join(temporaryRoot, "context-failure-"));
+    mkdirSync(join(projectRoot, ".git"));
+  });
 
   afterEach(() => {
     if (originalStdin) Object.defineProperty(process, "stdin", originalStdin);
     vi.restoreAllMocks();
+    rmSync(projectRoot, { recursive: true, force: true });
   });
 
   it("例外名とメッセージ先頭200字を1行で出力する", async () => {
@@ -408,7 +417,7 @@ describe("context.ts: hook失敗時のstderr", () => {
     Object.defineProperty(process, "stdin", {
       value: Readable.from([Buffer.from(JSON.stringify({
         session_id: "synthetic-hook-session",
-        cwd: process.cwd(),
+        cwd: projectRoot,
         hook_event_name: "UserPromptSubmit",
         prompt: privatePrompt,
       }), "utf-8")]),
@@ -437,7 +446,7 @@ describe("context.ts: hook失敗時のstderr", () => {
     Object.defineProperty(process, "stdin", {
       value: Readable.from([Buffer.from(JSON.stringify({
         session_id: "synthetic-hook-session",
-        cwd: process.cwd(),
+        cwd: projectRoot,
         hook_event_name: "UserPromptSubmit",
         prompt: "synthetic prompt",
       }), "utf-8")]),
@@ -461,7 +470,7 @@ describe("context.ts: hook失敗時のstderr", () => {
     Object.defineProperty(process, "stdin", {
       value: Readable.from([Buffer.from(JSON.stringify({
         session_id: "synthetic-hook-session",
-        cwd: process.cwd(),
+        cwd: projectRoot,
         hook_event_name: "UserPromptSubmit",
         prompt: "",
       }), "utf-8")]),
@@ -483,7 +492,7 @@ describe("context.ts: hook失敗時のstderr", () => {
     Object.defineProperty(process, "stdin", {
       value: Readable.from([Buffer.from(JSON.stringify({
         session_id: "synthetic-hook-session",
-        cwd: process.cwd(),
+        cwd: projectRoot,
         hook_event_name: "UserPromptSubmit",
         prompt: "",
       }), "utf-8")]),

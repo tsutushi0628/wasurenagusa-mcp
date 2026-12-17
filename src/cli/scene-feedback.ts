@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { getCliMemoryDirectory } from "../config.js";
+import { getMemoryPath } from "../config.js";
 import { runSceneFeedback } from "../scenes/feedback.js";
 import { isMainModule } from "../utils/cli-entry.js";
 import { findProjectRoot } from "../utils/projectRoot.js";
@@ -31,7 +31,7 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
     return 2;
   }
   try {
-    const memoryPath = getCliMemoryDirectory(findProjectRoot(process.cwd()));
+    const memoryPath = getMemoryPath(findProjectRoot(process.cwd()));
     const result = await runSceneFeedback(memoryPath, options.days, options.dryRun, new Date());
     if (options.dryRun) {
       process.stdout.write(`${JSON.stringify(result)}\n`);

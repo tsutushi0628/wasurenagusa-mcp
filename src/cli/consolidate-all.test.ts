@@ -1,13 +1,18 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, readdirSync } from "fs";
 import { join, resolve } from "path";
 import { tmpdir } from "os";
+import * as os from "os";
 import { spawnSync } from "child_process";
 import RawDatabase from "better-sqlite3";
-import { consolidateProject } from "./consolidate-all.js";
+import { consolidateProject, main } from "./consolidate-all.js";
 import { SQLiteStorage } from "../storage/sqlite.js";
+import * as configModule from "../config.js";
 import { config } from "../config.js";
+import * as feedback from "../scenes/feedback.js";
 import type { ConsolidatedConfig, ConsolidatedDont } from "../types.js";
+
+vi.mock("os", { spy: true });
 
 const DRY_RUN_REPORT_FILE = "consolidation-dryrun-report.json";
 
@@ -716,5 +721,115 @@ describe("consolidate-all main() CLI（実機）: APIキー無しでもdry-run�
       .split("\n")
       .map((l) => JSON.parse(l));
     expect(entries.some((e) => e.metric === "consolidation_count")).toBe(true);
+  });
+});
+
+describe("consolidate-all: 夜の場面採点", () => {
+  const today = "2026-12-18";
+  const now = new Date("2026-12-17T21:30:00Z");
+  let root: string;
+  let fallbackStore: string;
+  let trackingFile: string;
+
+  beforeEach(() => {
+    const temporaryRoot = resolve(".tmp");
+    mkdirSync(temporaryRoot, { recursive: true });
+    root = mkdtempSync(join(temporaryRoot, "nightly-scenes-"));
+    fallbackStore = join(root, "fallback");
+    const scheduler = join(root, ".wasurenagusa", "scheduler");
+    mkdirSync(scheduler, { recursive: true });
+    trackingFile = join(scheduler, "active-projects.json");
+    vi.spyOn(os, "homedir").mockReturnValue(root);
+    vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
+    vi.stubEnv("WASURENAGUSA_MEMORY_PATH", fallbackStore);
+    vi.stubEnv("WASURENAGUSA_SCENES_PATH", "");
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE", "jev");
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>());
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function trackProjects(...names: string[]): string[] {
+    const projects = names.map((name) => ({ name, path: join(root, name), lastSessionAt: now.toISOString(), sessionTopic: "sample" }));
+    writeFileSync(trackingFile, JSON.stringify({ projects, updatedAt: now.toISOString(), maxActiveProjects: 5 }));
+    return projects.map(({ path }) => join(path, ".wasurenagusa"));
+  }
+
+  function resultFile(store: string): string {
+    return join(store, "scene-feedback", `${today}.json`);
+  }
+
+  it("保存先が別の2プロジェクトをそれぞれ1回採点する", async () => {
+    const stores = trackProjects("first", "second");
+    const runFeedback = vi.spyOn(feedback, "runSceneFeedback");
+
+    await main();
+
+    expect(runFeedback.mock.calls).toEqual(stores.map((store) => [store, 1, false, now]));
+    for (const store of stores) expect(existsSync(resultFile(store))).toBe(true);
+    expect(existsSync(resultFile(fallbackStore))).toBe(false);
+  });
+
+  it("2プロジェクトの保存先が同じなら1回だけ採点する", async () => {
+    trackProjects("first", "second");
+    const sharedStore = join(root, "shared");
+    vi.spyOn(configModule, "getMemoryPath").mockReturnValue(sharedStore);
+    const runFeedback = vi.spyOn(feedback, "runSceneFeedback");
+
+    await main();
+
+    expect(runFeedback.mock.calls).toEqual([[sharedStore, 1, false, now]]);
+    expect(existsSync(resultFile(sharedStore))).toBe(true);
+  });
+
+  it("先の保存先が失敗しても次の保存先を採点する", async () => {
+    const [first, second] = trackProjects("first", "second");
+    mkdirSync(first, { recursive: true });
+    writeFileSync(join(first, "scene-feedback"), "directory conflict");
+    const runFeedback = vi.spyOn(feedback, "runSceneFeedback");
+
+    await main();
+
+    expect(runFeedback.mock.calls.some(([store]) => store === fallbackStore)).toBe(false);
+    expect(existsSync(resultFile(second))).toBe(true);
+  });
+
+  it.each([
+    { label: "3日前のファイルだけ", files: ["2026-12-15"], days: 3, since: "2026-12-15" },
+    { label: "結果ファイルなし", files: [], days: 1, since: "2026-12-17" },
+    { label: "今日のファイルだけ", files: [today], days: 1, since: "2026-12-17" },
+    { label: "今日・未来・前年のファイル", files: [today, "2026-12-19", "2025-12-14", "2025-12-15"], days: 368, since: "2025-12-15" },
+  ])("0プロジェクトでも従来の保存先を $label から $days 日ぶん採点する", async ({ files, days, since }) => {
+    trackProjects();
+    const directory = join(fallbackStore, "scene-feedback");
+    if (files.length > 0) mkdirSync(directory, { recursive: true });
+    for (const date of files) writeFileSync(join(directory, `${date}.json`), JSON.stringify({ corrections: [] }));
+    const runFeedback = vi.spyOn(feedback, "runSceneFeedback");
+
+    await main();
+
+    expect(runFeedback.mock.calls).toEqual([[fallbackStore, days, false, now]]);
+    expect(JSON.parse(readFileSync(resultFile(fallbackStore), "utf8")).period.since).toBe(`${since}T00:00:00.000+09:00`);
+  });
+
+  it("判定役offでは場面を採点しない", async () => {
+    const [store] = trackProjects("first");
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE", "off");
+    const runFeedback = vi.spyOn(feedback, "runSceneFeedback");
+
+    await main();
+
+    expect(runFeedback).not.toHaveBeenCalled();
+    expect(existsSync(resultFile(store))).toBe(false);
+    expect(existsSync(resultFile(fallbackStore))).toBe(false);
   });
 });

@@ -21,7 +21,7 @@ describe("wasurenagusa-rules の場面コマンド", () => {
     mkdirSync(".tmp", { recursive: true });
     memoryPath = mkdtempSync(join(".tmp", "rules-scenes-"));
     vi.spyOn(configModule, "getMemoryPath").mockReturnValue(memoryPath);
-    vi.spyOn(configModule, "getCliMemoryDirectory").mockReturnValue(memoryPath);
+    vi.spyOn(configModule, "getCliMemoryDirectory").mockReturnValue(join(memoryPath, "legacy-store"));
     vi.stubEnv("WASURENAGUSA_SCENES_PATH", "");
     vi.stubEnv("WASURENAGUSA_SCENE_JUDGE", "off");
     vi.stubEnv("WASURENAGUSA_SCENE_JUDGE_URL", "");
@@ -176,6 +176,18 @@ describe("wasurenagusa-rules の場面コマンド", () => {
     expect(output).toBe('fallback\ngcp-deploy\ttrue\nanother\tfalse\nselectedSceneIds\t["gcp-deploy"]\n');
   });
 
+  it("scene-checkは保存先のフォルダが無いときに何も作らない", async () => {
+    writeScenes([scene]);
+    vi.stubEnv("WASURENAGUSA_SCENES_PATH", join(memoryPath, "scenes.json"));
+    const missingStore = join(memoryPath, "missing-store");
+    vi.mocked(configModule.getMemoryPath).mockReturnValue(missingStore);
+
+    expect(await main(["scene-check", "--text", "gcloud", "--json"])).toBe(0);
+    expect(JSON.parse(output).selectedSceneIds).toEqual([scene.id]);
+    expect(existsSync(missingStore)).toBe(false);
+    expect(readdirSync(memoryPath)).toEqual(["scenes.json"]);
+  });
+
   it("scene-listはDBを開かず、有効・無効の状態と注意の行数を1場面1行で出す", async () => {
     writeScenes([scene, { ...scene, id: "disabled", title: "無効の場面", notes: ["注意1行", "注意2行"], enabled: false }]);
     expect(await main(["scene-list"])).toBe(0);
@@ -183,7 +195,7 @@ describe("wasurenagusa-rules の場面コマンド", () => {
     expect(existsSync(join(memoryPath, "memory.db"))).toBe(false);
   });
 
-  it("scene-scoreは場面ごとの差と採点対象外の件数を出す", async () => {
+  it("scene-scoreは場面の保存先から差と採点対象外の件数を出す", async () => {
     const privatePrompt = "架空の採点依頼";
     writeScenes([scene]);
     writeFileSync(join(memoryPath, "scenes-regression.json"), JSON.stringify({ version: 1, cases: [
@@ -210,7 +222,27 @@ describe("wasurenagusa-rules の場面コマンド", () => {
     expect(readdirSync(memoryPath).sort()).toEqual(["scenes-regression.json", "scenes.json"]);
   });
 
-  it("scene-reportはJSTの月曜で区切り、ログと重複を除いた指摘を週ごとに数える", async () => {
+  it.each([
+    ["壊れたJSON", '{"cases": ["synthetic input",'],
+    ["異なるversion", '{"version":2,"cases":[]}'],
+    ["壊れたUTF-8", Buffer.concat([Buffer.from('{"version":1,"cases":[],"note":"'), Buffer.from([0xc3]), Buffer.from('"}')])],
+  ])("scene-scoreは%sで終了コード1と入力を含まないエラー1行を返す", async (_kind, contents) => {
+    writeFileSync(join(memoryPath, "scenes-regression.json"), contents);
+
+    expect(await main(["scene-score", "--json"])).toBe(1);
+    expect(output).toBe("");
+    expect(errors).toMatch(/^\[scene-score\][^\r\n]*\n$/u);
+    expect(errors).not.toContain("synthetic input");
+  });
+
+  it("scene-scoreは正解表が無ければ全部0と終了コード0を返す", async () => {
+    expect(await main(["scene-score", "--json"])).toBe(0);
+    expect(JSON.parse(output)).toEqual({ correct: 0, missed: 0, extra: 0, skipped: 0, mismatches: [] });
+    expect(errors).toBe("");
+  });
+
+  it("scene-reportはJSTの週ごとに発言の行だけと重複を除いた指摘を数える", async () => {
+    vi.mocked(configModule.getCliMemoryDirectory).mockReturnValue(memoryPath);
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-17T08:00:00+09:00"));
     writeScenes([scene, { ...scene, id: "zero", title: "件数が0の場面" }]);
@@ -218,14 +250,16 @@ describe("wasurenagusa-rules の場面コマンド", () => {
     const reportsPath = join(memoryPath, "scene-feedback");
     mkdirSync(logsPath);
     mkdirSync(reportsPath);
-    const log = (ts: string, kind: string) => JSON.stringify({
-      ts, kind, route: "judge", durationMs: 12, askedSceneCount: 1, emittedSceneIds: [scene.id],
+    const promptContext = { sessionId: "A", transcriptPath: join(memoryPath, "session.jsonl"), alreadyEmittedSceneIds: [] };
+    const log = (ts: string, kind: string, context: object = {}) => JSON.stringify({
+      ts, kind, route: "judge", durationMs: 12, askedSceneCount: 1, emittedSceneIds: [scene.id], ...context,
     });
-    writeFileSync(join(logsPath, "scene-judge-2026-12-13.jsonl"), log("2026-12-13T23:59:59.999+09:00", "prompt"));
+    writeFileSync(join(logsPath, "scene-judge-2026-12-13.jsonl"), log("2026-12-13T23:59:59.999+09:00", "prompt", promptContext));
     writeFileSync(join(logsPath, "scene-judge-2026-12-14.jsonl"), [
       "{broken", log("2026-12-13T15:00:00.000Z", "delegation"),
       log("2026-12-14T09:00:00+09:00", "delegation"), log("2026-12-14T09:30:00+09:00", "delegation"),
-      log("2026-12-14T10:00:00+09:00", "prompt"), log("2026-12-14T10:00:00+09:00", "other"),
+      log("2026-12-14T10:00:00+09:00", "prompt", promptContext), log("2026-12-14T10:00:00+09:00", "other"),
+      log("2026-12-14T10:30:00+09:00", "prompt"),
     ].join("\n"));
     const beforeMonday = { at: "2026-12-13T14:59:59.999Z", sessionId: "A", rule: "確認する", scene: "確認",
       sceneId: scene.id, kind: "shown_not_followed", probability: 0.9 };
@@ -266,6 +300,23 @@ describe("wasurenagusa-rules の場面コマンド", () => {
     expect(await main(["scene-report", "--json"])).toBe(0);
     expect(JSON.parse(output).weeks).toEqual(["2026-11-23", "2026-11-30", "2026-12-07", "2026-12-14"]);
     expect(errors).toBe("");
+  });
+
+  it("scene-reportは場面と同じ保存先で発言ログを読む", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-17T08:00:00+09:00"));
+    writeScenes([scene]);
+    const logsPath = join(memoryPath, "logs");
+    mkdirSync(logsPath);
+    writeFileSync(join(logsPath, "scene-judge-2026-12-17.jsonl"), JSON.stringify({
+      ts: "2026-12-17T07:00:00+09:00", kind: "prompt", route: "fallback", durationMs: 12, askedSceneCount: 0,
+      emittedSceneIds: [scene.id], sessionId: "A", transcriptPath: join(memoryPath, "session.jsonl"), alreadyEmittedSceneIds: [],
+    }));
+
+    expect(await main(["scene-report", "--weeks", "1", "--json"])).toBe(0);
+    expect(JSON.parse(output).scenes).toEqual([
+      { sceneId: scene.id, title: scene.title, weeks: [{ shown: 1, not_shown: 0, shown_not_followed: 0 }] },
+    ]);
   });
 
   it("入力不足・未対応の種類ではusageを出し、入力した文を返さない", async () => {

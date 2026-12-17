@@ -38,7 +38,11 @@ export async function logSceneSelection(
       const { sessionId, transcriptPath, alreadyEmittedSceneIds } = promptContext;
       Object.assign(entry, { sessionId, transcriptPath, alreadyEmittedSceneIds });
     }
-    await mkdir(logsDir, { recursive: true });
+    try {
+      await mkdir(logsDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
     await appendFile(path, `${JSON.stringify(entry)}\n`, "utf8");
   } catch {
     return;

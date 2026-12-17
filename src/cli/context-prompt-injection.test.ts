@@ -14,6 +14,7 @@ import { applyCorrectionEvidence } from "../corrections/store.js";
 import { correctionConditionKey, serializeCorrectionRuleInput } from "../corrections/rule-template.js";
 import { hashSessionId } from "../corrections/session-store.js";
 import * as sceneRender from "../scenes/render.js";
+import { readEmittedSceneIds } from "../scenes/session.js";
 import { migrateV11ToV12, migrateV12ToV13, migrateV13ToV14 } from "../storage/migration.js";
 import { SQLiteStorage } from "../storage/sqlite.js";
 import { initializeCorrectionSchema } from "../storage/correction-schema.js";
@@ -41,7 +42,7 @@ const changedEnvironmentKeys = [
   "WASURENAGUSA_CORRECTION_COMPLIANCE",
 ] as const;
 
-async function runContextHook(hookInput: Record<string, unknown>): Promise<{ status: string; output: string }> {
+async function runContextHook(hookInput: Record<string, unknown>, onWrite?: () => void): Promise<{ status: string; output: string }> {
   Object.defineProperty(process, "stdin", {
     value: Readable.from([Buffer.from(JSON.stringify(hookInput), "utf8")]),
     configurable: true,
@@ -50,6 +51,7 @@ async function runContextHook(hookInput: Record<string, unknown>): Promise<{ sta
   const stdout = new Writable({
     write(chunk, _encoding, callback) {
       output += chunk.toString();
+      onWrite?.();
       callback();
     },
   });
@@ -589,6 +591,7 @@ describe("context.ts: 発言への場面の注意", () => {
   afterEach(() => {
     Object.defineProperty(process, "stdin", stdin);
     Object.defineProperty(process, "stdout", stdout);
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
@@ -630,6 +633,12 @@ describe("context.ts: 発言への場面の注意", () => {
     }
   }
 
+  function readSceneLog(): string {
+    const logDir = join(memoryPath, "logs");
+    const log = readdirSync(logDir).find((name) => name.startsWith("scene-judge-"));
+    return readFileSync(join(logDir, log!), "utf8").trim();
+  }
+
   it("指摘の本文とledgerを保って、場面の注意だけを後ろに足す", async () => {
     seedExistingRule();
     const control = await prompt("without-scenes");
@@ -650,6 +659,81 @@ describe("context.ts: 発言への場面の注意", () => {
     writeScene();
     vi.spyOn(sceneRender, "renderScenes").mockImplementationOnce(() => { throw new Error("synthetic scene failure"); });
     expect(await prompt("failed-scene-render")).toEqual(control);
+  });
+
+  it.each([
+    { label: "残り時間があれば判定を待ってstdoutとログに残す", expired: false },
+    { label: "残り時間がなければ判定を中断して終了する", expired: true },
+  ])("本体の例外後、$label", async ({ expired }) => {
+    seedExistingRule();
+    writeScene([sceneNote], ["関係しない語"]);
+    const sessionId = "failed-context";
+    const transcriptPath = join(projectRoot, "transcript.jsonl");
+    writeFileSync(transcriptPath, "");
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE", "jev");
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE_API_KEY", randomUUID());
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE_TIMEOUT_MS", "3000");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let clock = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    let requestStarted!: (signal: AbortSignal) => void;
+    const request = new Promise<AbortSignal>((resolve) => { requestStarted = resolve; });
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation((_url, options) => new Promise((resolve) => {
+      requestStarted(options?.signal as AbortSignal);
+      if (!expired) setImmediate(() => resolve(Response.json({ answers: { "gcp-deploy": { noul: 1 } } })));
+    })));
+    vi.spyOn(transcriptReader, "readTranscriptDelta").mockImplementationOnce(async () => {
+      await request;
+      if (expired) clock += CONTEXT_HOOK_TIMEOUT_MS - CONTEXT_HOOK_OUTPUT_RESERVE_MS - 500;
+      throw new Error("synthetic transcript failure");
+    });
+
+    const privatePrompt = "gcloud を使う架空の依頼本文";
+    const result = await runContextHook({
+      session_id: sessionId, cwd: projectRoot, hook_event_name: "UserPromptSubmit",
+      prompt: privatePrompt, transcript_path: transcriptPath,
+    });
+    expect(result.status).toBe("failed");
+    const log = readSceneLog();
+    if (expired) {
+      expect(result.output).toBe("");
+      expect((await request).aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(JSON.parse(log).emittedSceneIds).toEqual([]);
+    } else {
+      expect(result.output).toBe(sceneText);
+      expect(JSON.parse(log)).toMatchObject({ kind: "prompt", route: "judge", sessionId, transcriptPath, emittedSceneIds: ["gcp-deploy"] });
+      expect(log).not.toContain(privatePrompt);
+    }
+  });
+
+  it("保存先の無い発言hookは場面の注意だけを出す", async () => {
+    writeScene();
+    vi.stubEnv("WASURENAGUSA_SCENES_PATH", join(memoryPath, "scenes.json"));
+    const missingStore = join(projectRoot, "missing-store");
+    memoryPathState.value = missingStore;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    expect(await prompt("uninitialized-project")).toEqual({ status: "failed", output: sceneText });
+    expect(existsSync(missingStore)).toBe(false);
+  });
+
+  it("stdoutが成功しstatusがtimeoutでも場面を出し済みに記録する", async () => {
+    writeScene();
+    const sessionId = "written-at-deadline";
+    let clock = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const result = await runContextHook({
+      session_id: sessionId, cwd: projectRoot, hook_event_name: "UserPromptSubmit", prompt: "gcloud deploy",
+    }, () => { clock += CONTEXT_HOOK_TIMEOUT_MS - CONTEXT_HOOK_OUTPUT_RESERVE_MS; });
+
+    expect(result).toEqual({ status: "timeout", output: sceneText });
+    expect(JSON.parse(readSceneLog()).emittedSceneIds).toEqual(["gcp-deploy"]);
+    expect(await readEmittedSceneIds(memoryPath, sessionId)).toEqual(new Set(["gcp-deploy"]));
+    expect((await prompt(sessionId)).output).toBe("");
   });
 
   it.each([

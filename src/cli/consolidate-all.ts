@@ -6,6 +6,7 @@
  */
 
 import { basename } from "path";
+import { statSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 import { writeFile } from "fs/promises";
@@ -24,12 +25,14 @@ import type { ForgettingSweepCandidate, ForgettingApplyResult } from "../consoli
 import { runDreamGenerationForProject } from "./dream-worker.js";
 import { config, getCliMemoryDirectory, getMemoryPath } from "../config.js";
 import { runSceneFeedback } from "../scenes/feedback.js";
+import { listSceneFiles, SCENE_FEEDBACK_DIRECTORY } from "../scenes/files.js";
+import { DAY_MS } from "../scenes/period.js";
 import { findProjectRoot } from "../utils/projectRoot.js";
 import { isMainModule } from "../utils/cli-entry.js";
 import { increment } from "../observability/counters.js";
-import { generateJstTimestamp } from "../utils/operation-logger.js";
+import { generateJstDatePart, generateJstTimestamp } from "../utils/operation-logger.js";
 import type { GenerateTextFn } from "../llm/provider.js";
-import type { MemoryEntry } from "../types.js";
+import type { ActiveProject, MemoryEntry } from "../types.js";
 
 /** 夜間統合dry-runレポートのファイル名（各プロジェクトの.wasurenagusa配下） */
 export const DRY_RUN_REPORT_FILE = "consolidation-dryrun-report.json";
@@ -266,38 +269,60 @@ export function applyForgettingForProject(projectPath: string): ForgettingApplyR
   }
 }
 
-/**
- * 前の日の指摘を「場面の注意が出ていたか」で分ける（wasurenagusa-scene-feedback と同じ処理）。
- * 判定役が jev のときだけ流す。失敗しても夜のジョブ全体は落とさない。
- */
-async function runNightlySceneFeedback(): Promise<void> {
+async function getNightlySceneFeedbackDays(memoryPath: string, now: Date): Promise<number> {
+  const directory = join(memoryPath, SCENE_FEEDBACK_DIRECTORY);
+  const today = Date.parse(generateJstDatePart(now));
+  for (const filename of (await listSceneFiles(directory)).sort().reverse()) {
+    if (!/^\d{4}-\d{2}-\d{2}\.json$/u.test(filename)) continue;
+    const date = filename.slice(0, 10);
+    const resultAt = Date.parse(date);
+    if (!Number.isFinite(resultAt) || resultAt >= today || new Date(resultAt).toISOString().slice(0, 10) !== date) continue;
+    if (statSync(join(directory, filename), { throwIfNoEntry: false })?.isFile()) return (today - resultAt) / DAY_MS;
+  }
+  return 1;
+}
+
+async function runNightlySceneFeedback(projects: readonly ActiveProject[]): Promise<void> {
   if (process.env.WASURENAGUSA_SCENE_JUDGE !== "jev") return;
-  try {
-    const memoryPath = getCliMemoryDirectory(findProjectRoot(process.cwd()));
-    const { period, sessionsSeen, unreadableSessions, counts, regressionCasesAdded } =
-      await runSceneFeedback(memoryPath, 1, false, new Date());
-    log(`[consolidate-all] scene feedback: ${JSON.stringify({ period, sessionsSeen, unreadableSessions, counts, regressionCasesAdded })}`);
-  } catch {
-    log("[consolidate-all] scene feedback failed");
+  const now = new Date();
+  const targets: Array<ActiveProject | undefined> = [...projects];
+  if (targets.length === 0) targets.push(undefined);
+  const seen = new Set<string>();
+  for (const project of targets) {
+    try {
+      let memoryPath: string;
+      if (project === undefined) {
+        memoryPath = getCliMemoryDirectory(findProjectRoot(process.cwd()));
+      } else {
+        memoryPath = getMemoryPath(project.path);
+      }
+      if (seen.has(memoryPath)) continue;
+      seen.add(memoryPath);
+      const days = await getNightlySceneFeedbackDays(memoryPath, now);
+      const { period, sessionsSeen, unreadableSessions, counts, regressionCasesAdded } = await runSceneFeedback(memoryPath, days, false, now);
+      log(`[consolidate-all] scene feedback: ${JSON.stringify({ period, sessionsSeen, unreadableSessions, counts, regressionCasesAdded })}`);
+    } catch {
+      log("[consolidate-all] scene feedback failed");
+    }
   }
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
+  const schedulerDir = join(homedir(), ".wasurenagusa", "scheduler");
+  const tracker = new ActiveProjectsTracker(schedulerDir);
+  let projects: ActiveProject[] = [];
   try {
-    await consolidateActiveProjects();
+    projects = await tracker.getActiveProjects();
+    await consolidateActiveProjects(projects);
   } finally {
-    await runNightlySceneFeedback();
+    await runNightlySceneFeedback(projects);
   }
 }
 
-async function consolidateActiveProjects(): Promise<void> {
+async function consolidateActiveProjects(projects: readonly ActiveProject[]): Promise<void> {
   // 統合はdry-run化されておりLLM呼び出しは行わない（consolidateProjectのJSDoc参照）ため、
   // APIキーの有無に関わらず処理を実行する。夢生成（F3）はAPIキー無し環境ではプロバイダ側で
   // fail-openする（consolidateProject内のcatchで捕捉・ログのみ）。
-  const schedulerDir = join(homedir(), ".wasurenagusa", "scheduler");
-  const tracker = new ActiveProjectsTracker(schedulerDir);
-  const projects = await tracker.getActiveProjects();
-
   if (projects.length === 0) {
     log("[consolidate-all] No active projects found.");
     return;
