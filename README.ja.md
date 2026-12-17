@@ -285,6 +285,157 @@ MCP サーバー初回起動時に `.wasurenagusa/owner-profile.md` が自動生
 
 各メモリカテゴリにはエントリ上限（デフォルト: 100）がある。超過すると古いエントリがアーカイブファイル（`*-archive.md`）に自動移動される。ログは別途 30 日ローテーション。データは削除されず、アクティブな検索パスから外れるだけ。
 
+### 場面の注意
+
+場面ごとに決めた注意の行を、発言やサブエージェントへの依頼文がその場面に当たるときだけ差し込む。
+デフォルトでは、場面の `keywords` の語が本文に入っているかで選ぶ。このとき、場面を選ぶために本文を外へ送ることはない。
+判定役（`WASURENAGUSA_SCENE_JUDGE=jev`）を使うと、当たるかどうかを外の判定役の API に聞く。場面に関係する言葉が入っているだけでは出なくなる。
+差し込む文は、見出し「場面の注意（今回関係）」の下に、場面の `title` と注意の行を並べたものになる。
+
+#### 場面の書き方
+
+場面は、保存先（`MEMORY_DIR`、デフォルトは `.wasurenagusa/`）の直下の `scenes.json` に書く。
+`MEMORY_DIR` のデフォルトはプロジェクトからの相対パスのため、場面はプロジェクトごとに持つ。
+別の場所に置くときは、`WASURENAGUSA_SCENES_PATH` にファイルのパスを渡す。
+`scenes.json` は利用者のデータで、git には入らない（セットアップの5で、保存先を `.gitignore` に入れてあるため）。
+場面を足すときも直すときも、このファイルを直接書き換える。
+
+```json
+{
+  "version": 1,
+  "scenes": [
+    {
+      "id": "db-migration",
+      "title": "データベースの移行",
+      "applies": "本番のデータベースの表や列を変える作業をする、または移行の手順を書く",
+      "not_applies": "移行の仕組みについて質問するだけで、作業はしない",
+      "keywords": ["マイグレーション", "migration"],
+      "notes": [
+        "移行の前に本番のバックアップを取る",
+        "同じ手順を先にステージングで流す"
+      ],
+      "enabled": true
+    }
+  ]
+}
+```
+
+| 欄 | 必須 | 中身 |
+|----|------|------|
+| `id` | 必須 | 場面の名前。1行で書く。同じ `id` が2つあると、先の1つだけを読む |
+| `title` | 必須 | 差し込むときに出す場面の題。1行で書く |
+| `applies` | 必須 | 当たる場面の文。判定役に渡す |
+| `not_applies` | 任意 | 当たらない場面の文。判定役に渡す |
+| `keywords` | 任意 | 判定役が使えないときに照合する語（デフォルト: 空） |
+| `notes` | 必須 | 差し込む注意。1件を1行で書き、1件以上 |
+| `enabled` | 任意 | `false` にすると、その場面を使わない（デフォルト: `true`） |
+
+ファイル全体は `{"version": 1, "scenes": [...]}` で包む。
+形が合わない場面は読み込まれず、ファイルが読めないときは場面が0件になる。どちらもエラーは出ない。
+書き換えたら、`wasurenagusa-rules scene-list` で読み込まれた場面を確かめる。
+
+#### 注意が差し込まれるとき
+
+- 発言のとき: `UserPromptSubmit` フックの `wasurenagusa-context` が、発言の本文で場面を選ぶ（フックの設定はセットアップの4）
+- サブエージェントへ依頼を出すとき: `wasurenagusa-rules inject-sub --query "<依頼文>"` が、関係する記録済みの規則と場面の注意を標準出力に出す
+
+`inject-sub` は、依頼を出すスクリプトやフックから呼び、その出力を依頼文に足す。
+
+判定役を使うときは、どちらの場合も、有効な場面を全部まとめて判定役に1回で聞く。
+当たる確からしさが `WASURENAGUSA_SCENE_THRESHOLD`（デフォルト: `0.55`）以上の場面の注意だけを差し込む。
+
+発言のときは、同じセッションで同じ場面を1回だけ出す。
+そのセッションで出し済みの場面は、判定役に聞かず、語の照合にもかけない。有効な場面が全部出し済みなら、判定役を呼ばず、本文も送らない。
+SessionStart と PreCompact のフックがその記録を消すので、セッションが始まったときと会話を圧縮したあとには、同じ場面がまた出る。
+`inject-sub` にはこの制限が無く、当たれば毎回出す。
+
+発言のときの場面の処理は、`wasurenagusa-context` のほかの処理（記憶や指摘の注入）と並行して走る。
+フックの持ち時間に間に合わなければ、場面の注意だけを出さず、ほかの注入はそのまま出す。
+
+#### 判定役が使えないとき
+
+次のときは、場面の `keywords` の語が本文に入っているかの照合に切り替える（英字の大文字と小文字は区別しない）。
+
+- 判定役が `off`（デフォルト）のとき
+- 判定役の URL が `https` でないとき（鍵を暗号化せずに送らないよう、`http` は `127.0.0.1` と `localhost` だけを通す）
+- 鍵が無いとき
+- 判定役の API がエラーを返したとき
+- 判定役の答えに、使える確からしさが1つも無いとき
+- 時間内に答えが返らないとき
+
+判定役が使えなくても、`keywords` を書いた場面の注意は照合で出る。`keywords` が空の場面は、照合では出ない。
+判定役を使わない場合は、`keywords` だけで場面を選ぶ使い方になる。
+
+答えを待つ時間の上限は `WASURENAGUSA_SCENE_JUDGE_TIMEOUT_MS`（デフォルト: `1200` ミリ秒）。
+100 から 3000 の範囲の外の値を入れると、1200 ミリ秒になる。
+次のときは、この上限より早く打ち切る。
+
+- 発言のとき: フック全体の残り時間が短ければ、それに合わせて打ち切る
+- `inject-sub` のとき: コマンドを始めてから 2.5 秒で打ち切る
+
+#### 判定役に送られるもの
+
+判定役を `jev` にすると、次のものが判定役の API（デフォルト: `https://api.typesafe.ai/v1/systemone`）に送られる。
+
+- 発言かサブエージェントへの依頼文の、先頭 4000 字
+- 有効な場面それぞれの `id` と `applies` と `not_applies`（発言のときは、そのセッションで出し済みの場面を除く）
+
+場面の `title` と `keywords` と `notes` は送らない。`scene-check` で試した文も、同じように送られる。
+
+#### 判定役の鍵
+
+鍵はリポジトリに入れない。置き方は次のどちらか。
+
+1. `~/.wasurenagusa/.env` に `WASURENAGUSA_SCENE_JUDGE_API_KEY` を書く
+2. 鍵を1行だけ書いたファイルを作り、そのパスを `WASURENAGUSA_SCENE_JUDGE_API_KEY_FILE` に渡す
+
+ソースからビルドした場合は、1の `.env` の代わりに、clone したディレクトリ直下の `.env` を使ってもよい（この `.env` は `.gitignore` 済み）。
+
+```bash
+# ~/.wasurenagusa/.env の例（2の置き方）
+WASURENAGUSA_SCENE_JUDGE=jev
+WASURENAGUSA_SCENE_JUDGE_API_KEY_FILE=/path/to/scene-judge.key
+```
+
+両方を設定したときは、`WASURENAGUSA_SCENE_JUDGE_API_KEY` を使う。
+鍵を替えるときは、置いた1か所を書き換えるだけでよい。
+場面の記録（下の `scene-judge-*.jsonl`）には、鍵も発言の本文も書かれない。
+
+#### 確かめ方と記録
+
+プロジェクトのディレクトリで打つ（保存先をそこから決めるため）。
+
+```bash
+# 文がどの場面に当たるかを試す（--kind のデフォルトは prompt）
+wasurenagusa-rules scene-check --text "本番のマイグレーションを流して"
+wasurenagusa-rules scene-check --text "README を直して" --kind delegation --json
+
+# 読み込まれた場面の一覧
+wasurenagusa-rules scene-list
+```
+
+判定役が `off` のときの `scene-check` の出力:
+
+```
+fallback
+db-migration	true
+selectedSceneIds	["db-migration"]
+```
+
+1行目は経路で、判定役に聞いたときは `judge`、照合に切り替えたときは `fallback` になる。
+続く行は場面ごとの結果で、`judge` なら当たる確からしさ、`fallback` なら語が入っていたか（`true` か `false`）を出す。
+最後の行は、注意を出す場面の `id`。
+`scene-check` には、セッションで1回だけにする制限をかけない。`--json` を付けると、同じ中身を JSON 1行で出す。
+`scene-list` は、場面ごとに `id` と `title` と注意の行数と `enabled` を、タブ区切りで1行に出す。
+
+1回ごとの記録は、保存先の `logs/scene-judge-YYYY-MM-DD.jsonl` に1行ずつ残る。1行に入るのは次のもの。
+
+- 発言か依頼文かの別
+- 経路（場面が無いときや、場面が全部出し済みのときは `none`）
+- かかった時間
+- 判定役に聞いた場面の数
+- 出した場面の `id`
+
 ---
 
 ## セットアップ
@@ -337,6 +488,16 @@ GEMINI_API_KEY=your-key-here
 | `MAX_ENTRIES_PER_CATEGORY` | 任意 | カテゴリ別エントリ上限（デフォルト: `100`） |
 | `LOG_RETENTION_DAYS` | 任意 | ログ保持日数（デフォルト: `30`） |
 | `SLACK_WEBHOOK_URL` | 任意 | 自律タスクの完了/失敗を Slack に通知 |
+| `WASURENAGUSA_SCENE_JUDGE` | 任意 | 場面の判定役。`jev` で使い、`off` で使わない（デフォルト: `off`） |
+| `WASURENAGUSA_SCENE_JUDGE_URL` | 任意 | 判定役の API の URL（デフォルト: `https://api.typesafe.ai/v1/systemone`） |
+| `WASURENAGUSA_SCENE_JUDGE_MODEL` | 任意 | 判定役のモデル（デフォルト: `jev-latest`） |
+| `WASURENAGUSA_SCENE_JUDGE_API_KEY` | 任意 | 判定役の鍵。`WASURENAGUSA_SCENE_JUDGE_API_KEY_FILE` より先に使う |
+| `WASURENAGUSA_SCENE_JUDGE_API_KEY_FILE` | 任意 | 判定役の鍵を1行で書いたファイルのパス |
+| `WASURENAGUSA_SCENE_JUDGE_TIMEOUT_MS` | 任意 | 判定役の答えを待つ上限のミリ秒（デフォルト: `1200`） |
+| `WASURENAGUSA_SCENE_THRESHOLD` | 任意 | 注意を出す確からしさの下限。0 から 1（デフォルト: `0.55`） |
+| `WASURENAGUSA_SCENES_PATH` | 任意 | 場面のファイルのパス（デフォルト: 保存先の `scenes.json`） |
+
+場面の変数の使い方は、「主要機能」の「場面の注意」にある。
 
 ### 3. Claude Code に MCP サーバーを登録
 
@@ -354,6 +515,17 @@ claude mcp add wasurenagusa -- wasurenagusa-mcp
 {
   "hooks": {
     "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "wasurenagusa-context",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
       {
         "hooks": [
           {
@@ -464,11 +636,16 @@ Claude Code を起動する。初回は `.wasurenagusa/` ディレクトリが�
 
 | コマンド | 用途 | 呼び出し元 |
 |---------|------|-----------|
-| `wasurenagusa-context` | config + dont + ベクトル関連記憶をstdoutに出力 | SessionStart Hook / PreCompact Hook |
+| `wasurenagusa-context` | config + dont + ベクトル関連記憶をstdoutに出力 | SessionStart Hook / UserPromptSubmit Hook / PreCompact Hook |
 | `wasurenagusa-analyze` | 会話を LLM 分析し自動保存 | Stop Hook |
 | `wasurenagusa-backfill` | ベクトル未生成エントリの embedding を生成 | バックグラウンド（自動起動） |
 | `wasurenagusa-rebuild` | 壊れたメモリデータの修復（重複排除・ログ再配置） | 手動 |
 | `wasurenagusa-spec-update` | Spec ドキュメント自動更新 | cron / systemd timer |
+| `wasurenagusa-rules inject-sub --query <依頼文> [--project <名前>] [--limit <件数>]` | 記録済みの規則のうち依頼文に関係するもの（デフォルト: 5件）と、場面の注意を stdout に出力 | 依頼を出すスクリプトやフック |
+| `wasurenagusa-rules record --rule <規則> --scene <規則が要る状況> [--quote <原文>] [--project <名前>]` | 規則を1件記録する。同じ規則文があれば原文だけを足す（`--scene` は規則に付ける1行で、`scenes.json` の場面とは別） | 手動 |
+| `wasurenagusa-rules list [--query <語>] [--project <名前>] [--limit <件数>]` | 記録済みの規則の一覧（デフォルト: 20件） | 手動 |
+| `wasurenagusa-rules scene-check --text <文> [--kind prompt\|delegation] [--json]` | 文がどの場面に当たるかを試す | 手動 |
+| `wasurenagusa-rules scene-list` | 読み込まれた場面の一覧 | 手動 |
 
 ---
 

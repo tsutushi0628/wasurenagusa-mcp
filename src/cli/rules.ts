@@ -11,8 +11,15 @@ import { basename, join } from "path";
 import { SQLiteStorage } from "../storage/sqlite.js";
 import { config, getMemoryPath } from "../config.js";
 import { countExplicitRules, recordExplicitRule, renderRulesForSubagent, findExplicitRules } from "../corrections/explicit.js";
+import { logSceneSelection } from "../scenes/log.js";
+import { appendSceneOutput, renderScenes } from "../scenes/render.js";
+import { selectScenes, type SceneSelection } from "../scenes/select.js";
+import { loadScenes } from "../scenes/store.js";
 import { findProjectRoot } from "../utils/projectRoot.js";
 import { isDirectRun } from "../utils/cli-entry.js";
+
+const RULES_USAGE = "usage: wasurenagusa-rules inject-sub|import-rulings|record|list|scene-check|scene-list\n";
+const INJECT_SUB_SCENE_JUDGE_TIMEOUT_MS = 2500;
 
 function parseArgs(argv: string[]): { command: string; positional: string[]; flags: Record<string, string | true> } {
   const [command = "", ...rest] = argv;
@@ -34,11 +41,11 @@ function flag(flags: Record<string, string | true>, key: string): string | undef
   return typeof value === "string" ? value : undefined;
 }
 
-function openStorage(): { storage: SQLiteStorage; project: string } {
+function openStorage(): { storage: SQLiteStorage; project: string; memoryPath: string } {
   const projectRoot = findProjectRoot(process.cwd());
   const memoryPath = getMemoryPath(projectRoot);
   const storage = SQLiteStorage.openExistingForHook(join(memoryPath, config.sqliteFile), { mode: "auto" });
-  return { storage, project: basename(projectRoot) };
+  return { storage, project: basename(projectRoot), memoryPath };
 }
 
 interface LegacyRuling {
@@ -79,15 +86,79 @@ export function importRulings(storage: SQLiteStorage, json: { rulings: LegacyRul
   return lines.join("\n");
 }
 
+async function checkScenes(flags: Record<string, string | true>): Promise<number> {
+  const text = flag(flags, "text");
+  const { kind = "prompt" } = flags;
+  if (text === undefined || (kind !== "prompt" && kind !== "delegation")) {
+    process.stderr.write(RULES_USAGE);
+    return 2;
+  }
+  const memoryPath = getMemoryPath(findProjectRoot(process.cwd()));
+  const selection = await selectScenes({ memoryPath, text, kind, deadlineAt: Infinity });
+  const { emittedSceneIds: selectedSceneIds } = renderScenes(selection.selected, []);
+  const { route, assessments } = selection;
+  if (flags.json === true) {
+    process.stdout.write(`${JSON.stringify({ route, assessments, selectedSceneIds })}\n`);
+  } else {
+    const lines = assessments.map((assessment) => {
+      if ("probability" in assessment) return `${assessment.id}\t${assessment.probability}`;
+      return `${assessment.id}\t${assessment.keywordMatch}`;
+    });
+    process.stdout.write([route, ...lines, `selectedSceneIds\t${JSON.stringify(selectedSceneIds)}`, ""].join("\n"));
+  }
+  await logSceneSelection(memoryPath, kind, selection, selectedSceneIds);
+  return 0;
+}
+
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
+  const startedAt = Date.now();
   const { command, positional, flags } = parseArgs(argv);
   if (command === "inject-sub") {
-    const { storage, project } = openStorage();
+    const projectRoot = findProjectRoot(process.cwd());
+    const project = basename(projectRoot);
+    const memoryPath = getMemoryPath(projectRoot);
+    let query = flag(flags, "query");
+    if (query === undefined) query = "";
+    let storage: SQLiteStorage | undefined;
+    let output: string;
     try {
-      const text = renderRulesForSubagent(storage, { project: flag(flags, "project") ?? project, query: flag(flags, "query") ?? "", limit: Number(flag(flags, "limit") ?? 5) });
-      if (text) process.stdout.write(`${text}\n`);
-      return 0;
-    } finally { storage.close(); }
+      storage = SQLiteStorage.openExistingForHook(join(memoryPath, config.sqliteFile), { mode: "auto" });
+      output = renderRulesForSubagent(storage, { project: flag(flags, "project") ?? project, query, limit: Number(flag(flags, "limit") ?? 5) });
+    } catch {
+      output = "";
+    } finally {
+      storage?.close();
+    }
+
+    const sceneStartedAt = Date.now();
+    let selection: SceneSelection | undefined;
+    let emittedSceneIds: string[] = [];
+    try {
+      selection = await selectScenes({
+        memoryPath, text: query, kind: "delegation", deadlineAt: startedAt + INJECT_SUB_SCENE_JUDGE_TIMEOUT_MS,
+      });
+      const sceneRender = renderScenes(selection.selected, output.split(/\r\n?|\n/u));
+      output = appendSceneOutput(output, sceneRender.text);
+      emittedSceneIds = sceneRender.emittedSceneIds;
+    } catch {
+      // 既存の指摘を優先するため、場面の処理失敗は出力に反映しない。
+    }
+    if (output) process.stdout.write(`${output}\n`);
+    if (selection) {
+      await logSceneSelection(memoryPath, "delegation", selection, emittedSceneIds);
+    } else {
+      await logSceneSelection(memoryPath, "delegation", {
+        route: "none", durationMs: Date.now() - sceneStartedAt, askedSceneCount: 0,
+      }, []);
+    }
+    return 0;
+  }
+  if (command === "scene-check") return checkScenes(flags);
+  if (command === "scene-list") {
+    const scenes = await loadScenes(getMemoryPath(findProjectRoot(process.cwd())));
+    const rows = scenes.map(({ id, title, notes, enabled }) => `${id}\t${title}\t${notes.length}\t${enabled}`);
+    if (rows.length > 0) process.stdout.write(`${rows.join("\n")}\n`);
+    return 0;
   }
   if (command === "import-rulings") {
     const path = positional[0];
@@ -112,10 +183,15 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       return 0;
     } finally { storage.close(); }
   }
-  process.stderr.write("usage: wasurenagusa-rules inject-sub|import-rulings|record|list\n");
+  process.stderr.write(RULES_USAGE);
   return 2;
 }
 
 if (isDirectRun(process.argv[1], import.meta.url)) {
-  main().then((code) => process.exit(code)).catch((error) => { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); process.exit(1); });
+  main().then((code) => {
+    process.exitCode = code;
+  }).catch((error) => {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  });
 }

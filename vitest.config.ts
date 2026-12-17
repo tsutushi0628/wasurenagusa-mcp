@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
@@ -12,6 +14,8 @@ export default defineConfig({
       MEMORY_DIR: ".wasurenagusa",
       WASURENAGUSA_CORRECTION_LOOP: "",
       WASURENAGUSA_RULINGS_PATH: "",
+      WASURENAGUSA_SCENE_JUDGE: "off",
+      WASURENAGUSA_SCENES_PATH: resolve(".tmp", `vitest-scenes-${randomUUID()}.json`),
     },
   },
 });

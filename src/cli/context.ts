@@ -65,10 +65,16 @@ import {
   resolveSessionProject,
   supportsPendingOutputLedger,
 } from "../corrections/session-store.js";
+import { logSceneSelection } from "../scenes/log.js";
+import { appendSceneOutput, renderScenes, type SceneRender } from "../scenes/render.js";
+import { selectScenes, type SceneSelection } from "../scenes/select.js";
+import { clearEmittedScenes, readEmittedSceneIds, recordEmittedScenes } from "../scenes/session.js";
 
 export const CONTEXT_HOOK_STDIN_LIMIT_BYTES = 1024 * 1024;
 export const CONTEXT_HOOK_TIMEOUT_MS = 3500;
 export const CONTEXT_HOOK_OUTPUT_RESERVE_MS = 300;
+const SCENE_JUDGE_RESERVE_MS = 500;
+const SCENE_JUDGE_MINIMUM_TIMEOUT_MS = 150;
 
 export type ContextHookEventName = "SessionStart" | "UserPromptSubmit" | "PreCompact";
 
@@ -257,6 +263,7 @@ export type ContextLedgerTrigger = CorrectionInjectionTrigger;
 
 export interface EmitContextOutputInput {
   output: string;
+  sceneText?: string;
   rendered: CorrectionRenderResult;
   storage: SQLiteStorage;
   sessionIdHash: string;
@@ -277,6 +284,7 @@ export interface EmitContextOutputResult {
 
 export async function emitContextOutput({
   output,
+  sceneText = "",
   rendered,
   storage,
   sessionIdHash,
@@ -295,7 +303,7 @@ export async function emitContextOutput({
 
   let writeTimedOut = false;
   const writeSucceeded = await writeStdoutOnce(
-    output,
+    appendSceneOutput(output, sceneText),
     stdout,
     deadlineAt - Date.now() - CONTEXT_HOOK_OUTPUT_RESERVE_MS,
     () => {
@@ -773,6 +781,34 @@ function getOutputForNonStart(rendered: CorrectionRenderResult): string {
   return rendered.text;
 }
 
+async function preparePromptScenes(
+  memoryPath: string,
+  sessionId: string,
+  prompt: string,
+  deadlineAt: number,
+): Promise<SceneSelection | undefined> {
+  const remainingMs = deadlineAt - Date.now();
+  if (remainingMs <= 0) return undefined;
+  let timer: NodeJS.Timeout | undefined;
+  const prepare = async () => {
+    const excludedSceneIds = await readEmittedSceneIds(memoryPath, sessionId);
+    return selectScenes({
+      memoryPath, text: prompt, kind: "prompt", excludedSceneIds, deadlineAt,
+      minimumJudgeTimeoutMs: SCENE_JUDGE_MINIMUM_TIMEOUT_MS,
+    });
+  };
+  try {
+    const timeout = new Promise<undefined>((resolve) => {
+      timer = setTimeout(resolve, remainingMs, undefined);
+    });
+    return await Promise.race([prepare(), timeout]);
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function parseHookBudget(): number {
   const rawBudget = process.env.WASURENAGUSA_INJECTION_TOKEN_BUDGET;
   if (rawBudget === undefined) return DEFAULT_INJECTION_TOKEN_BUDGET;
@@ -1037,9 +1073,11 @@ export type ContextHookStatus = EmitContextOutputResult["status"] | "failed";
 export async function main(): Promise<ContextHookStatus> {
   const startedAt = Date.now();
   const deadlineAt = startedAt + CONTEXT_HOOK_TIMEOUT_MS;
+  const sceneDeadlineAt = deadlineAt - CONTEXT_HOOK_OUTPUT_RESERVE_MS - SCENE_JUDGE_RESERVE_MS;
   const stageDurationsMs = createCorrectionMetricStageDurations();
   const lap = createCorrectionMetricLap(stageDurationsMs, startedAt);
   let storage: SQLiteStorage | null = null;
+  let sceneReset: Promise<void> | undefined;
   try {
     const inputData = await readStdin(deadlineAt);
     lap("stdin");
@@ -1055,6 +1093,14 @@ export async function main(): Promise<ContextHookStatus> {
     const projectRoot = findProjectRoot(hookInput.cwd);
     const currentProject = basename(projectRoot);
     const memoryPath = getMemoryPath(projectRoot);
+    let sceneStartedAt: number | undefined;
+    let pendingSceneSelection: Promise<SceneSelection | undefined> | undefined;
+    if (hookInput.hook_event_name === "SessionStart" || hookInput.hook_event_name === "PreCompact") {
+      sceneReset = clearEmittedScenes(memoryPath, hookInput.session_id);
+    } else if (hookInput.hook_event_name === "UserPromptSubmit" && !automatedPrompt && hookInput.prompt?.trim()) {
+      sceneStartedAt = Date.now();
+      pendingSceneSelection = preparePromptScenes(memoryPath, hookInput.session_id, hookInput.prompt, sceneDeadlineAt);
+    }
     const correctionLoopRequested = correctionFeatureModes.correctionLoop === "on";
     const dbPath = join(memoryPath, config.sqliteFile);
     requireHookTime(deadlineAt);
@@ -1236,8 +1282,21 @@ export async function main(): Promise<ContextHookStatus> {
       if (captureStageMetrics) lap("store");
     }
 
+    let sceneOutput: { selection: SceneSelection; render: SceneRender } | undefined;
+    if (pendingSceneSelection && Date.now() <= sceneDeadlineAt) {
+      const sceneSelection = await pendingSceneSelection;
+      if (sceneSelection && Date.now() <= sceneDeadlineAt) {
+        try {
+          const render = renderScenes(sceneSelection.selected, output.split(/\r\n?|\n/u));
+          if (Date.now() <= sceneDeadlineAt) sceneOutput = { selection: sceneSelection, render };
+        } catch {
+          sceneOutput = undefined;
+        }
+      }
+    }
     const result = await emitContextOutput({
       output,
+      sceneText: sceneOutput?.render.text,
       rendered: correctionRender,
       storage,
       sessionIdHash,
@@ -1272,6 +1331,22 @@ export async function main(): Promise<ContextHookStatus> {
     if (result.status === "write_failed") console.error("[context] stdout write failed");
     if (result.status === "ledger_unknown") console.error("[context] correction ledger unknown");
     if (result.status === "timeout") console.error("[context] hook timeout");
+    if (sceneStartedAt !== undefined) {
+      let observation: Pick<SceneSelection, "route" | "durationMs" | "askedSceneCount"> = {
+        route: "none", durationMs: Date.now() - sceneStartedAt, askedSceneCount: 0,
+      };
+      let emittedIds: string[] = [];
+      if (sceneOutput) {
+        observation = sceneOutput.selection;
+        if (result.status === "emitted" || result.status === "ledger_unknown") {
+          emittedIds = sceneOutput.render.emittedSceneIds;
+        }
+      }
+      await Promise.all([
+        logSceneSelection(memoryPath, "prompt", observation, emittedIds),
+        recordEmittedScenes(memoryPath, hookInput.session_id, emittedIds),
+      ]);
+    }
     return result.status;
   } catch (error) {
     if (error instanceof HookTimeoutError || Date.now() >= deadlineAt - CONTEXT_HOOK_OUTPUT_RESERVE_MS) {
@@ -1283,6 +1358,7 @@ export async function main(): Promise<ContextHookStatus> {
     }
   } finally {
     storage?.close();
+    await sceneReset;
   }
 }
 

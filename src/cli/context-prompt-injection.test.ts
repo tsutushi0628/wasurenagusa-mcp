@@ -1,18 +1,23 @@
 import Database from "better-sqlite3";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { detectOwnerCorrections } from "../corrections/detector.js";
 import { extractOwnerEvent } from "../corrections/events.js";
+import { recordExplicitRule } from "../corrections/explicit.js";
 import { selectCorrectionInjections } from "../corrections/injection-policy.js";
 import { applyCorrectionEvidence } from "../corrections/store.js";
 import { correctionConditionKey, serializeCorrectionRuleInput } from "../corrections/rule-template.js";
 import { hashSessionId } from "../corrections/session-store.js";
+import * as sceneRender from "../scenes/render.js";
 import { migrateV11ToV12, migrateV12ToV13, migrateV13ToV14 } from "../storage/migration.js";
 import { SQLiteStorage } from "../storage/sqlite.js";
 import { initializeCorrectionSchema } from "../storage/correction-schema.js";
+import * as transcriptReader from "./transcript-reader.js";
 
 const { memoryPathState } = vi.hoisted(() => ({ memoryPathState: { value: "" } }));
 
@@ -21,7 +26,7 @@ vi.mock("../config.js", async (importOriginal) => {
   return { ...actual, getMemoryPath: () => memoryPathState.value };
 });
 
-import { main } from "./context.js";
+import { CONTEXT_HOOK_OUTPUT_RESERVE_MS, CONTEXT_HOOK_TIMEOUT_MS, main } from "./context.js";
 
 const scratchRoot = join(process.cwd(), ".tmp", "codex-T11");
 const changedEnvironmentKeys = [
@@ -51,6 +56,13 @@ async function runContextHook(hookInput: Record<string, unknown>): Promise<{ sta
   Object.defineProperty(process, "stdout", { value: stdout, configurable: true });
   return { status: await main(), output };
 }
+
+it("テストの既定値で判定役を無効にし、空の場面ファイルのパスを使う", () => {
+  expect(process.env.WASURENAGUSA_SCENE_JUDGE).toBe("off");
+  const scenesPath = process.env.WASURENAGUSA_SCENES_PATH;
+  expect(scenesPath).toBeTruthy();
+  expect(existsSync(String(scenesPath))).toBe(false);
+});
 
 describe("context.ts: 人間のコードだけのprompt", () => {
   let tempDirectory: string | undefined;
@@ -541,5 +553,227 @@ describe("context.ts: 人間のコードだけのprompt", () => {
       prompt: "文書の保存場所は？",
     });
     expect(unrelated.output).not.toContain(candidate.ruleText);
+  });
+});
+
+describe("context.ts: 発言への場面の注意", () => {
+  const existingRule = "gcloud の実行先を確認する";
+  const sceneNote = "本番の作業は承認を確認する";
+  const sceneText = `場面の注意（今回関係）\n[GCP・デプロイ]\n- ${sceneNote}`;
+  let projectRoot: string;
+  let memoryPath: string;
+  let dbPath: string;
+  let stdin: PropertyDescriptor;
+  let stdout: PropertyDescriptor;
+
+  beforeEach(() => {
+    stdin = Object.getOwnPropertyDescriptor(process, "stdin")!;
+    stdout = Object.getOwnPropertyDescriptor(process, "stdout")!;
+    mkdirSync(scratchRoot, { recursive: true });
+    projectRoot = mkdtempSync(join(scratchRoot, "context-scenes-"));
+    mkdirSync(join(projectRoot, ".git"));
+    memoryPath = join(projectRoot, ".wasurenagusa");
+    memoryPathState.value = memoryPath;
+    dbPath = join(memoryPath, "memory.db");
+    const storage = new SQLiteStorage(dbPath);
+    storage.initialize(memoryPath);
+    storage.close();
+    for (const key of changedEnvironmentKeys) vi.stubEnv(key, "off");
+    vi.stubEnv("WASURENAGUSA_SCENES_PATH", "");
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE", "off");
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE_URL", "");
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE_TIMEOUT_MS", "");
+    vi.stubEnv("WASURENAGUSA_SCENE_THRESHOLD", "");
+  });
+
+  afterEach(() => {
+    Object.defineProperty(process, "stdin", stdin);
+    Object.defineProperty(process, "stdout", stdout);
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    memoryPathState.value = "";
+    rmSync(projectRoot, { recursive: true, force: true });
+  });
+
+  function writeScene(notes: string[] = [sceneNote], keywords: string[] = ["gcloud"]): void {
+    writeFileSync(join(memoryPath, "scenes.json"), JSON.stringify({ version: 1, scenes: [{
+      id: "gcp-deploy", title: "GCP・デプロイ", applies: "GCPへデプロイする", keywords, notes,
+    }] }));
+  }
+
+  function prompt(sessionId: string, text: string = "```sh\ngcloud deploy\n```") {
+    return runContextHook({ session_id: sessionId, cwd: projectRoot, hook_event_name: "UserPromptSubmit", prompt: text });
+  }
+
+  function seedExistingRule(): void {
+    vi.stubEnv("WASURENAGUSA_CORRECTION_LOOP", "on");
+    vi.stubEnv("WASURENAGUSA_CORRECTION_INJECT", "on");
+    vi.stubEnv("WASURENAGUSA_RULINGS_PATH", join(projectRoot, "missing-rulings.json"));
+    const database = new Database(dbPath);
+    initializeCorrectionSchema(database);
+    database.close();
+    const storage = new SQLiteStorage(dbPath);
+    recordExplicitRule(storage, { rule: existingRule, scene: "gcloud", project: projectRoot.split("/").at(-1) });
+    storage.close();
+  }
+
+  function readLedger(sessionId: string): unknown[] {
+    const database = new Database(dbPath, { readonly: true });
+    try {
+      return database.prepare(`
+        SELECT bundle_key, version, output_order, body_hash, output_hash, token_estimate, body_included, stdout_status
+        FROM owner_correction_injections WHERE session_id_hash = ?
+      `).all(hashSessionId(sessionId));
+    } finally {
+      database.close();
+    }
+  }
+
+  it("指摘の本文とledgerを保って、場面の注意だけを後ろに足す", async () => {
+    seedExistingRule();
+    const control = await prompt("without-scenes");
+    expect(control.status).toBe("emitted");
+    expect(control.output).toContain(existingRule);
+
+    writeScene([existingRule, sceneNote]);
+    const combined = await prompt("with-scenes");
+    expect(combined).toEqual({ status: "emitted", output: `${control.output}\n\n${sceneText}` });
+
+    const controlEntries = readLedger("without-scenes");
+    expect(controlEntries).toHaveLength(1);
+    expect(readLedger("with-scenes")).toEqual(controlEntries);
+
+    writeFileSync(join(memoryPath, "scenes.json"), "{");
+    expect(await prompt("broken-scenes")).toEqual(control);
+
+    writeScene();
+    vi.spyOn(sceneRender, "renderScenes").mockImplementationOnce(() => { throw new Error("synthetic scene failure"); });
+    expect(await prompt("failed-scene-render")).toEqual(control);
+  });
+
+  it.each([
+    { name: "判定が100msで返り、指摘の処理に1500msかかる", correctionDelayMs: 1500, judgeResponds: true },
+    { name: "判定が返らず、指摘の処理が締切に近づく", correctionDelayMs: 2900, judgeResponds: false },
+  ])("$name 場合も指摘の出力とledgerを保つ", async ({ correctionDelayMs, judgeResponds }) => {
+    seedExistingRule();
+    const control = await prompt("control");
+    expect(control.status).toBe("emitted");
+    expect(control.output).toContain(existingRule);
+    const controlEntries = readLedger("control");
+    expect(controlEntries).toHaveLength(1);
+
+    if (judgeResponds) {
+      writeScene([sceneNote], ["関係しない語"]);
+    } else {
+      writeScene();
+    }
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE", "jev");
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE_API_KEY", randomUUID());
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE_TIMEOUT_MS", "3000");
+    const readTranscriptDelta = transcriptReader.readTranscriptDelta;
+    const transcriptPath = join(projectRoot, "transcript.jsonl");
+    writeFileSync(transcriptPath, "");
+    const completionOrder: string[] = [];
+    vi.spyOn(transcriptReader, "readTranscriptDelta").mockImplementationOnce(async (...args) => {
+      const delta = await readTranscriptDelta(...args);
+      await delay(correctionDelayMs);
+      completionOrder.push("correction");
+      return delta;
+    });
+    const fetchFn = vi.fn<typeof fetch>().mockImplementation(async (_url, options) => {
+      if (judgeResponds) {
+        await delay(100);
+        completionOrder.push("judge");
+        return new Response('{"model":"jev-latest","answers":{"gcp-deploy":{"noul":1}}}');
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => reject(new Error("synthetic judge abort")), { once: true });
+      });
+    });
+    vi.stubGlobal("fetch", fetchFn);
+    const combined = await runContextHook({
+      session_id: "timed-scenes", cwd: projectRoot, hook_event_name: "UserPromptSubmit",
+      prompt: "```sh\ngcloud deploy\n```", transcript_path: transcriptPath,
+    });
+
+    if (judgeResponds) {
+      expect(completionOrder).toEqual(["judge", "correction"]);
+      expect(combined).toEqual({ status: "emitted", output: `${control.output}\n\n${sceneText}` });
+    } else {
+      expect(combined).toEqual(control);
+      expect(fetchFn.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    }
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(readLedger("timed-scenes")).toEqual(controlEntries);
+  });
+
+  it("指摘を無効にしても場面を出し、同じセッションではPreCompact・SessionStartまで繰り返さない", async () => {
+    writeScene();
+    const sessionId = "repeat-scene";
+    expect(await prompt(sessionId)).toEqual({ status: "emitted", output: sceneText });
+    expect((await prompt(sessionId)).output).toBe("");
+    expect((await prompt("different-session")).output).toBe(sceneText);
+    for (const hookEventName of ["PreCompact", "SessionStart"]) {
+      const reset = await runContextHook({ session_id: sessionId, cwd: projectRoot, hook_event_name: hookEventName });
+      expect(reset.status).toBe("emitted");
+      expect(reset.output).not.toContain(sceneText);
+      expect((await prompt(sessionId)).output).toBe(sceneText);
+      expect((await prompt(sessionId)).output).toBe("");
+    }
+  });
+
+  it("自動の発言は判定役に送らず、場面を出した記録も作らない", async () => {
+    writeScene();
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE", "jev");
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE_API_KEY", randomUUID());
+    const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response('{"model":"jev-latest","answers":{"gcp-deploy":{"noul":1}}}'));
+    vi.stubGlobal("fetch", fetchFn);
+
+    expect((await prompt("automated-scene", "keep-alive: gcloud")).output).toBe("");
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect((await prompt("automated-scene")).output).toBe(sceneText);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("出力用の時間と500msを除いた残りが150msなら語の照合に戻る", async () => {
+    writeScene();
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE", "jev");
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE_API_KEY", randomUUID());
+    const fetchFn = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchFn);
+    let clock = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    const openHookStorage = SQLiteStorage.openExistingForHook.bind(SQLiteStorage);
+    vi.spyOn(SQLiteStorage, "openExistingForHook").mockImplementationOnce((...args) => {
+      clock += CONTEXT_HOOK_TIMEOUT_MS - CONTEXT_HOOK_OUTPUT_RESERVE_MS - 500 - 150;
+      return openHookStorage(...args);
+    });
+
+    expect(await prompt("near-deadline")).toEqual({ status: "emitted", output: sceneText });
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("判定役が応答しない実時間の待機を打ち切り、締切内に注意を出して記録する", async () => {
+    writeScene();
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE", "jev");
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE_API_KEY", randomUUID());
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE_TIMEOUT_MS", "180");
+    const fetchFn = vi.fn<typeof fetch>().mockImplementation(() => new Promise(() => {}));
+    vi.stubGlobal("fetch", fetchFn);
+
+    const startedAt = performance.now();
+    expect(await prompt("judge-timeout")).toEqual({ status: "emitted", output: sceneText });
+    const elapsedMs = performance.now() - startedAt;
+    expect(elapsedMs).toBeGreaterThanOrEqual(175);
+    expect(elapsedMs).toBeLessThan(CONTEXT_HOOK_TIMEOUT_MS - CONTEXT_HOOK_OUTPUT_RESERVE_MS);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+
+    const logDir = join(memoryPath, "logs");
+    const logs = readdirSync(logDir).filter((entry) => entry.startsWith("scene-judge-"));
+    expect(logs).toHaveLength(1);
+    expect(JSON.parse(readFileSync(join(logDir, logs[0]), "utf8"))).toMatchObject({
+      kind: "prompt", route: "fallback", askedSceneCount: 1, emittedSceneIds: ["gcp-deploy"],
+    });
   });
 });
