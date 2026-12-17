@@ -6,6 +6,7 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { SQLiteStorage } from "../storage/sqlite.js";
+import { correctionGraduationExclusionSql, revokeCorrectionGraduationForEvidence, type GraduationMode } from "./graduation.js";
 import { retrieveCorrectionCandidates } from "./retrieval.js";
 
 export const EXPLICIT_TOPIC_KEY = "explicit";
@@ -82,11 +83,12 @@ function insertEvent(
   );
 }
 
-function insertEvidence(db: Tx["db"], eventId: string, bundleKey: string, scene: string): void {
-  db.prepare(`
+function insertEvidence(db: Tx["db"], eventId: string, bundleKey: string, scene: string): boolean {
+  const result = db.prepare(`
     INSERT OR IGNORE INTO owner_correction_evidence (event_id, bundle_key, source, score, detector_version, conditions, polarity)
     VALUES (?, ?, 'request_repeat', 10, ?, ?, 'do')
   `).run(eventId, bundleKey, EXPLICIT_DETECTOR_VERSION, JSON.stringify({ kind: EXPLICIT_TOPIC_KEY, scene }));
+  return result.changes === 1;
 }
 
 /** 規則を確定済み束として保存。同じ規則文が既にあれば根拠だけ足す。 */
@@ -109,7 +111,8 @@ export function recordExplicitRule(storage: SQLiteStorage, input: ExplicitRuleIn
       if (quote) {
         const eventId = explicitEventId(bundleKey, quote, quoteAt);
         insertEvent(db, { eventId, at: quoteAt, quote, project: projectColumn, sourceKind });
-        insertEvidence(db, eventId, bundleKey, scene);
+        const addedEvidence = insertEvidence(db, eventId, bundleKey, scene);
+        if (addedEvidence && sourceKind === "user") revokeCorrectionGraduationForEvidence(db, bundleKey, at);
       }
       db.prepare(`
         UPDATE owner_correction_bundles
@@ -193,7 +196,10 @@ export function recurExplicitRule(
     if (quote) {
       const eventId = explicitEventId(target.bundle_key, quote, at);
       insertEvent(db, { eventId, at, quote, project: target.project, sourceKind: "user" });
-      insertEvidence(db, eventId, target.bundle_key, target.title);
+      if (insertEvidence(db, eventId, target.bundle_key, target.title)) revokeCorrectionGraduationForEvidence(db, target.bundle_key, at);
+    } else {
+      // 原文が空でも「また同じ指摘を受けた」ことに変わりはないので、卒業は取り消す。
+      revokeCorrectionGraduationForEvidence(db, target.bundle_key, at);
     }
     db.prepare("UPDATE owner_correction_bundles SET occurrence_count = occurrence_count + 1, last_seen_at = ? WHERE bundle_key = ?")
       .run(at, target.bundle_key);
@@ -339,7 +345,7 @@ export interface ScoredExplicitRule { bundleKey: string; version: number; ruleTe
 /** 明示規則を全件読んで依頼文との近さで並べる（281件程度、数ms）。 */
 export function rankExplicitRules(
   db: Pick<Database.Database, "prepare">,
-  input: { query: string; project: string; limit?: number; minRelevance?: number },
+  input: { query: string; project: string; limit?: number; minRelevance?: number; graduationMode?: GraduationMode },
 ): ScoredExplicitRule[] {
   const terms = explicitQueryTerms(input.query);
   if (terms.length === 0) return [];
@@ -350,6 +356,7 @@ export function rankExplicitRules(
     FROM owner_correction_bundles b JOIN memories m ON m.id = b.memory_id
     WHERE b.topic_key = ? AND b.status = 'confirmed' AND m.state = 'active'
       AND (b.visibility = 'owner' OR b.project = ?)
+      ${correctionGraduationExclusionSql(db, input.graduationMode)}
   `).all(EXPLICIT_TOPIC_KEY, input.project) as Array<{ bundle_key: string; version: number; rule_text: string; scene: string; visibility: "owner" | "project"; project: string; last_seen_at: string; occurrence_count: number; excerpts: string | null }>;
   const minRelevance = input.minRelevance ?? EXPLICIT_MIN_RELEVANCE;
   return rows

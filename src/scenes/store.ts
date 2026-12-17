@@ -9,6 +9,7 @@ export interface Scene {
   keywords: string[];
   notes: string[];
   enabled: boolean;
+  covers?: string[];
 }
 
 function isNonBlankText(value: unknown): value is string {
@@ -21,7 +22,7 @@ function isNonBlankLine(value: unknown): value is string {
 
 function parseScene(value: unknown): Scene | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-  const { id, title, applies, not_applies: notApplies, keywords = [], notes, enabled = true } = value as Record<string, unknown>;
+  const { id, title, applies, not_applies: notApplies, keywords = [], notes, enabled = true, covers } = value as Record<string, unknown>;
   if (
     !isNonBlankLine(id) || !isNonBlankLine(title) || !isNonBlankText(applies) ||
     (notApplies !== undefined && typeof notApplies !== "string") ||
@@ -29,7 +30,9 @@ function parseScene(value: unknown): Scene | undefined {
     !Array.isArray(notes) || notes.length === 0 || !notes.every(isNonBlankLine) ||
     typeof enabled !== "boolean"
   ) return undefined;
-  return { id, title, applies, notApplies, keywords, notes, enabled };
+  let coveredBundles: string[] = [];
+  if (Array.isArray(covers)) coveredBundles = covers.filter((key): key is string => typeof key === "string");
+  return { id, title, applies, notApplies, keywords, notes, enabled, covers: coveredBundles };
 }
 
 export async function loadScenes(memoryPath: string): Promise<Scene[]> {

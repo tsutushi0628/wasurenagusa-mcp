@@ -98,7 +98,9 @@ describe("nightly CLI entries with MEMORY_DIR", () => {
 
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(0);
-    expect(JSON.parse(result.stdout)).toMatchObject({ mode: "on", status: "written", principles: 0 });
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      mode: "on", status: "written", candidateCount: 0, graduatedCount: 0, newlyGraduated: 0, revoked: 0,
+    });
     const reportDirectory = join(memoryPath, "reports", "graduation");
     const proposalFile = readdirSync(reportDirectory).find((name) => name.startsWith("proposal-") && name.endsWith(".json"));
     expect(proposalFile).toBeDefined();

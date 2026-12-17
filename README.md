@@ -530,6 +530,7 @@ To add or change scenes, edit this file directly.
 | `keywords` | No | Words matched when the judge is not available (default: empty) |
 | `notes` | Yes | Notes to inject. One line per note, at least one note |
 | `enabled` | No | Set to `false` to stop using the scene (default: `true`) |
+| `covers` | No | Bundle keys of the corrections whose content this scene's notes now carry. With `WASURENAGUSA_GRADUATION=on`, the nightly job (`graduation-export`) stops injecting the listed corrections on each message. Recording the same correction again puts it back at once. Not sent to the judge (default: empty) |
 
 Wrap the whole file in `{"version": 1, "scenes": [...]}`.
 A scene with the wrong shape is skipped, and an unreadable file means zero scenes. Neither case shows an error.

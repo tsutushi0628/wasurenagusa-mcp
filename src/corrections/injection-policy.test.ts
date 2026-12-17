@@ -2,17 +2,19 @@ import Database from "better-sqlite3";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runGraduationExportCli } from "../cli/graduation-export.js";
+import { main as runRulesCli } from "../cli/rules.js";
+import * as configModule from "../config.js";
 import { initializeCorrectionSchema } from "../storage/correction-schema.js";
 import { migrateV11ToV12, migrateV12ToV13, migrateV13ToV14 } from "../storage/migration.js";
 import { SQLiteStorage } from "../storage/sqlite.js";
 import { detectOwnerCorrections } from "./detector.js";
 import { extractOwnerEvent } from "./events.js";
-import {
-  createCorrectionGraduationProposal,
-  recordSuccessfulCorrectionGraduationImport,
-} from "./graduation.js";
+import { findExplicitRules, recordExplicitRule, recurExplicitRule } from "./explicit.js";
+import { createCorrectionGraduationProposal } from "./graduation.js";
 import { selectCorrectionInjections, type CorrectionInjectionRequest } from "./injection-policy.js";
 import { renderCorrectionRules } from "./render.js";
+import { retrieveCorrectionCandidates } from "./retrieval.js";
 import { correctionConditionKey, serializeCorrectionRuleInput } from "./rule-template.js";
 import { applyCorrectionEvidence, cancelCorrectionBundle, disputeCorrectionBundles, storedBundleKey } from "./store.js";
 
@@ -20,6 +22,10 @@ vi.mock("fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("fs")>();
   return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
 });
+
+const verificationScene = {
+  id: "verification", title: "文書の口調", applies: "口調を確認する", keywords: ["口調"], notes: ["敬体の文末を照合する"], enabled: true,
+};
 
 interface RuleInput {
   bundleKey: string;
@@ -39,7 +45,6 @@ describe("owner correction injection policy", () => {
   let dbPath: string;
   let storage: SQLiteStorage;
   let previousGraduationMode: string | undefined;
-  let previousGraduationKnowledgePath: string | undefined;
   let previousPrinciplesMode: string | undefined;
   let previousStrengthMode: string | undefined;
   let previousCorrectionReinjectMode: string | undefined;
@@ -51,7 +56,6 @@ describe("owner correction injection policy", () => {
 
   beforeEach(() => {
     previousGraduationMode = process.env.WASURENAGUSA_GRADUATION;
-    previousGraduationKnowledgePath = process.env.WASURENAGUSA_JEV_KNOWLEDGE_PATH;
     previousPrinciplesMode = process.env.WASURENAGUSA_PRINCIPLES;
     previousStrengthMode = process.env.WASURENAGUSA_STRENGTH;
     previousCorrectionReinjectMode = process.env.WASURENAGUSA_CORRECTION_REINJECT;
@@ -83,8 +87,6 @@ describe("owner correction injection policy", () => {
     rmSync(tempDir, { recursive: true, force: true });
     if (previousGraduationMode === undefined) delete process.env.WASURENAGUSA_GRADUATION;
     else process.env.WASURENAGUSA_GRADUATION = previousGraduationMode;
-    if (previousGraduationKnowledgePath === undefined) delete process.env.WASURENAGUSA_JEV_KNOWLEDGE_PATH;
-    else process.env.WASURENAGUSA_JEV_KNOWLEDGE_PATH = previousGraduationKnowledgePath;
     if (previousPrinciplesMode === undefined) delete process.env.WASURENAGUSA_PRINCIPLES;
     else process.env.WASURENAGUSA_PRINCIPLES = previousPrinciplesMode;
     if (previousStrengthMode === undefined) delete process.env.WASURENAGUSA_STRENGTH;
@@ -100,6 +102,7 @@ describe("owner correction injection policy", () => {
     if (previousRulingsPath === undefined) delete process.env.WASURENAGUSA_RULINGS_PATH;
     else process.env.WASURENAGUSA_RULINGS_PATH = previousRulingsPath;
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   function migrateToV13(schemaVersion = 13): void {
@@ -315,6 +318,13 @@ describe("owner correction injection policy", () => {
       trigger: "prompt",
       ...overrides,
     };
+  }
+
+  function runNightlyGraduation(): ReturnType<typeof runGraduationExportCli> {
+    vi.stubEnv("WASURENAGUSA_CORRECTION_LOOP", "on");
+    vi.stubEnv("WASURENAGUSA_MEMORY_PATH", tempDir);
+    vi.stubEnv("WASURENAGUSA_SCENES_PATH", "");
+    return runGraduationExportCli(["--out", join(tempDir, "proposal.json")]);
   }
 
   function writeRuling(rule: string, quotes: string[], status: string, project: string | null = null, scope = "all"): void {
@@ -895,11 +905,10 @@ describe("owner correction injection policy", () => {
     expect(selected.rules.every((rule) => rule.bundleKey.startsWith("confirmed-"))).toBe(true);
   });
 
-  it("提案・Jev受取後も指摘リストに一致しない原則の配送を続ける", () => {
+  it("候補だけの原則は差し込みに残り、場面のcoversに載る原則だけを差し込みから外す", () => {
     migrateToV13();
     process.env.WASURENAGUSA_GRADUATION = "on";
     process.env.WASURENAGUSA_PRINCIPLES = "on";
-    delete process.env.WASURENAGUSA_JEV_KNOWLEDGE_PATH;
     const principleKey = `pr:v1:${"c".repeat(64)}`;
     const memberKey = `oc:v2:${"d".repeat(64)}`;
     const alwaysKey = `oc:v2:${"a".repeat(64)}`;
@@ -939,16 +948,13 @@ describe("owner correction injection policy", () => {
     const proposal = createCorrectionGraduationProposal(storage, {
       at: "2026-10-07T00:00:00.000Z",
       sourceHead: "f".repeat(40),
-    });
+    })?.proposal;
     expect(proposal?.principles.map((principle) => principle.principle_key)).toContain(principleKey);
     expect(proposal?.principles.find((principle) => principle.principle_key === alwaysKey)).toMatchObject({
       delivery: "always",
       triggers: [],
     });
 
-    const knowledgePath = join(tempDir, "jev-knowledge.json");
-    writeFileSync(knowledgePath, JSON.stringify({ version: 1, cards: [] }), "utf8");
-    process.env.WASURENAGUSA_JEV_KNOWLEDGE_PATH = knowledgePath;
     const pendingPrompt = selectCorrectionInjections(storage, request({
       at: "2026-10-08T00:00:00.000Z",
       trigger: "prompt",
@@ -962,11 +968,10 @@ describe("owner correction injection policy", () => {
     expect(pendingPrompt.rules.map((rule) => rule.bundleKey)).toContain(principleKey);
     expect(pendingRefresh.rules.map((rule) => rule.bundleKey)).toContain(principleKey);
 
-    writeFileSync(knowledgePath, JSON.stringify({
-      version: 1,
-      cards: [{ id: "g-synthetic", evidence_ids: [principleKey] }],
-    }), "utf8");
-    recordSuccessfulCorrectionGraduationImport(storage, proposal!, knowledgePath, "2026-10-08T00:00:00.000Z");
+    const linked = createCorrectionGraduationProposal(storage, {
+      at: "2026-10-08T00:00:00.000Z", sourceHead: "f".repeat(40), scenes: [{ ...verificationScene, covers: [principleKey] }],
+    });
+    expect(linked).toMatchObject({ graduatedCount: 1, newlyGraduated: 1 });
 
     const prompt = selectCorrectionInjections(storage, request({
       at: "2026-10-08T00:00:00.000Z",
@@ -984,35 +989,29 @@ describe("owner correction injection policy", () => {
       humanOrdinal: 0,
     }));
 
-    expect(prompt.rules.map((rule) => rule.bundleKey)).toContain(principleKey);
-    expect(refresh.rules.map((rule) => rule.bundleKey)).toContain(principleKey);
-    expect(start.rules.map((rule) => rule.bundleKey)).toContain(principleKey);
+    expect(prompt.rules.map((rule) => rule.bundleKey)).not.toContain(principleKey);
+    expect(refresh.rules.map((rule) => rule.bundleKey)).not.toContain(principleKey);
+    expect(start.rules.map((rule) => rule.bundleKey)).not.toContain(principleKey);
     expect(prompt.rules.map((rule) => rule.bundleKey)).toContain(alwaysKey);
     expect(refresh.rules.map((rule) => rule.bundleKey)).toContain(alwaysKey);
     expect(start.rules.map((rule) => rule.bundleKey)).toContain(alwaysKey);
-
-    process.env.WASURENAGUSA_JEV_KNOWLEDGE_PATH = join(tempDir, "missing-jev-knowledge.json");
-    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-    const unreadable = selectCorrectionInjections(storage, request({
-      at: "2026-10-08T00:00:00.000Z",
-      trigger: "prompt",
-      humanOrdinal: 1,
-    }));
-    stderrSpy.mockRestore();
-    expect(unreadable.rules.map((rule) => rule.bundleKey)).toContain(principleKey);
   });
 
   it("schema v12では卒業表を参照せず既存の注入を続ける", () => {
     process.env.WASURENAGUSA_GRADUATION = "on";
-    process.env.WASURENAGUSA_JEV_KNOWLEDGE_PATH = join(tempDir, "missing-jev-knowledge.json");
     addRule({ bundleKey: "schema-v12-rule", topicKey: "verification" });
+    const explicit = recordExplicitRule(storage, {
+      rule: "照合結果を確認する", scene: "照合結果の確認", at: "2026-10-01T00:00:00.000Z",
+    });
 
     const result = selectCorrectionInjections(storage, request({ trigger: "start", humanOrdinal: 0 }));
+    const prompt = selectCorrectionInjections(storage, request({ query: explicit.rule }));
 
     expect(result.rules.map((rule) => rule.bundleKey)).toContain("schema-v12-rule");
+    expect(prompt.rules.map((rule) => rule.bundleKey)).toContain(explicit.bundleKey);
   });
 
-  it.each(["start", "prompt", "refresh", "compact"] as const)("卒業済みの全体設計規則も指摘リストに一致しなければ%s注入する", (trigger) => {
+  it.each(["start", "prompt", "refresh", "compact"] as const)("卒業済みの全体設計規則は%sの差し込みから外す", (trigger) => {
     migrateToV13();
     process.env.WASURENAGUSA_GRADUATION = "on";
     const bundleKey = `oc:v2:${"2".repeat(64)}`;
@@ -1024,17 +1023,11 @@ describe("owner correction injection policy", () => {
         VALUES (?, '2026-10-02T00:00:00.000Z', 'synthetic-proposal-hash')
       `).run(bundleKey);
     });
-    const knowledgePath = join(tempDir, "jev-knowledge.graduated.json");
-    writeFileSync(knowledgePath, JSON.stringify({
-      version: 1,
-      cards: [{ id: "g-synthetic", evidence_ids: [bundleKey] }],
-    }), "utf8");
-    process.env.WASURENAGUSA_JEV_KNOWLEDGE_PATH = knowledgePath;
     writeRuling("合成の回答規則", ["おい質問に答えろ"], "active");
 
     const result = selectCorrectionInjections(storage, request({ trigger, humanOrdinal: 31 }));
 
-    expect(result.rules.map((rule) => rule.bundleKey)).toEqual([bundleKey]);
+    expect(result.rules.map((rule) => rule.bundleKey)).toEqual([]);
     expect(result.rulingsExcludedCount).toBe(0);
     expect(storage.runCorrectionTransaction(({ db }) => db.prepare(
       "SELECT revoked_at FROM owner_correction_graduations WHERE bundle_key = ?",
@@ -1086,12 +1079,10 @@ describe("owner correction injection policy", () => {
     ]);
   });
 
-  it("卒業後も新根拠の有無によらず注入し、選択では卒業記録を書き換えない", () => {
+  it("卒業中は差し込みから外し、選択は記録を保ち、夜の新根拠による取り消しで差し込みに戻す", () => {
     migrateToV13();
     process.env.WASURENAGUSA_GRADUATION = "on";
     const bundleKey = `oc:v2:${"7".repeat(64)}`;
-    const knowledgePath = join(tempDir, "jev-knowledge.json");
-    process.env.WASURENAGUSA_JEV_KNOWLEDGE_PATH = knowledgePath;
     addRule({ bundleKey, topicKey: "verification" });
     storage.runCorrectionTransaction(({ db }) => {
       db.prepare(`
@@ -1099,16 +1090,12 @@ describe("owner correction injection policy", () => {
         VALUES (?, '2026-10-02T00:00:00.000Z', 'synthetic-proposal-hash')
       `).run(bundleKey);
     });
-    writeFileSync(knowledgePath, JSON.stringify({
-      version: 1,
-      cards: [{ id: "g-synthetic", evidence_ids: [bundleKey] }],
-    }), "utf8");
     const beforeEvidence = selectCorrectionInjections(storage, request({
       at: "2026-10-02T12:00:00.000Z",
       trigger: "prompt",
       humanOrdinal: 1,
     }));
-    expect(beforeEvidence.rules.map((rule) => rule.bundleKey)).toContain(bundleKey);
+    expect(beforeEvidence.rules.map((rule) => rule.bundleKey)).not.toContain(bundleKey);
     addCorrectionEvidence(bundleKey, 1);
 
     const result = selectCorrectionInjections(storage, request({
@@ -1121,25 +1108,23 @@ describe("owner correction injection policy", () => {
     `).get(bundleKey) as { revoked_at: string | null });
 
     expect(graduation.revoked_at).toBeNull();
-    expect(result.rules.map((rule) => rule.bundleKey)).toContain(bundleKey);
+    expect(result.rules.map((rule) => rule.bundleKey)).not.toContain(bundleKey);
 
-    const nextProposal = createCorrectionGraduationProposal(storage, {
+    const next = createCorrectionGraduationProposal(storage, {
       at: "2026-10-05T00:00:00.000Z",
       sourceHead: "e".repeat(40),
+      scenes: [{ ...verificationScene, covers: [bundleKey] }],
     });
-    expect(nextProposal?.principles).toEqual([]);
-    writeFileSync(knowledgePath, JSON.stringify({ version: 1, cards: [] }), "utf8");
-    recordSuccessfulCorrectionGraduationImport(storage, nextProposal!, knowledgePath, "2026-10-05T00:00:00.000Z");
+    expect(next).toMatchObject({ proposal: { principles: [] }, revoked: 1, graduatedCount: 0 });
     const restored = selectCorrectionInjections(storage, request({
       at: "2026-10-05T00:00:00.000Z",
       trigger: "prompt",
       humanOrdinal: 3,
     }));
-    expect(result.rules.map((rule) => rule.bundleKey)).toContain(bundleKey);
     expect(restored.rules.map((rule) => rule.bundleKey)).toContain(bundleKey);
   });
 
-  it("卒業on/offともJev反映済みの原則をprompt注入する", () => {
+  it("卒業onの原則はprompt差し込みから外し、offにすると差し込みに戻す", () => {
     migrateToV13();
     process.env.WASURENAGUSA_GRADUATION = "on";
     process.env.WASURENAGUSA_PRINCIPLES = "on";
@@ -1158,19 +1143,148 @@ describe("owner correction injection policy", () => {
         VALUES (?, '2026-10-02T00:00:00.000Z', 'synthetic-proposal-hash')
       `).run(principleKey);
     });
-    const knowledgePath = join(tempDir, "jev-knowledge.json");
-    writeFileSync(knowledgePath, JSON.stringify({
-      version: 1,
-      cards: [{ id: "g-synthetic", evidence_ids: [principleKey] }],
-    }), "utf8");
-    process.env.WASURENAGUSA_JEV_KNOWLEDGE_PATH = knowledgePath;
 
     const graduated = selectCorrectionInjections(storage, request({ humanOrdinal: 1, trigger: "prompt" }));
     process.env.WASURENAGUSA_GRADUATION = "off";
     const restored = selectCorrectionInjections(storage, request({ humanOrdinal: 1, trigger: "prompt" }));
 
-    expect(graduated.rules.map((rule) => rule.bundleKey)).toContain(principleKey);
+    expect(graduated.rules.map((rule) => rule.bundleKey)).not.toContain(principleKey);
     expect(restored.rules.map((rule) => rule.bundleKey)).toContain(principleKey);
+  });
+
+  it("明示規則2件と口調1件の候補から場面に紐づく1件を発言照合・SessionStart・inject-subの指摘から外す", async () => {
+    migrateToV13();
+    process.env.WASURENAGUSA_GRADUATION = "on";
+    const at = "2026-10-01T00:00:00.000Z";
+    const linked = recordExplicitRule(storage, { rule: "返信の口調を整える", scene: "返信の口調", at });
+    const unlinked = recordExplicitRule(storage, { rule: "文書の敬体を確認する", scene: "文書の敬体", at });
+    const toneKey = `oc:v2:${"3".repeat(64)}`;
+    const toneRule = "敬体で回答する";
+    addRule({ bundleKey: toneKey, topicKey: "tone", ruleText: toneRule });
+    addCorrectionEvidence(toneKey, 1);
+    storage.runCorrectionTransaction(({ db }) => {
+      for (const { bundleKey } of [linked, unlinked]) {
+        db.prepare("UPDATE owner_correction_bundles SET continuation_basis = 'synthetic-continuation' WHERE bundle_key = ?").run(bundleKey);
+        db.prepare("UPDATE owner_correction_versions SET continuation_basis = 'synthetic-continuation' WHERE bundle_key = ?").run(bundleKey);
+      }
+    });
+    writeFileSync(join(tempDir, "scenes.json"), JSON.stringify({
+      version: 1, scenes: [{ ...verificationScene, covers: [linked.bundleKey], notes: [linked.rule] }],
+    }));
+    vi.spyOn(configModule, "getMemoryPath").mockReturnValue(tempDir);
+    vi.stubEnv("WASURENAGUSA_SCENE_JUDGE", "off");
+    vi.stubEnv("WASURENAGUSA_SCENES_PATH", "");
+    const input = request({ query: "返信 口調 文書 敬体" });
+    const related = () => retrieveCorrectionCandidates(storage, input).related.map((rule) => rule.bundleKey).sort();
+    const sessionStart = () => selectCorrectionInjections(storage, { ...input, trigger: "start", humanOrdinal: 0 })
+      .rules.map((rule) => rule.bundleKey).sort();
+    let output = "";
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => { output += String(chunk); return true; });
+    const injectSub = async () => {
+      output = "";
+      expect(await runRulesCli(["inject-sub", "--project", input.project, "--query", input.query])).toBe(0);
+      return output.split("場面の注意（今回関係）");
+    };
+    const allKeys = [linked.bundleKey, unlinked.bundleKey, toneKey].sort();
+    expect(related()).toEqual(allKeys);
+    expect(sessionStart()).toEqual(allKeys);
+    const [before] = await injectSub();
+    for (const rule of [linked.rule, unlinked.rule, toneRule]) expect(before).toContain(rule);
+
+    expect(await runNightlyGraduation()).toMatchObject({ candidateCount: 3, graduatedCount: 1, newlyGraduated: 1, revoked: 0 });
+    expect(storage.runCorrectionTransaction(({ db }) => db.prepare(
+      "SELECT bundle_key, revoked_at FROM owner_correction_graduations",
+    ).all())).toEqual([{ bundle_key: linked.bundleKey, revoked_at: null }]);
+    const remainingKeys = [unlinked.bundleKey, toneKey].sort();
+    expect(related()).toEqual(remainingKeys);
+    expect(sessionStart()).toEqual(remainingKeys);
+    const [corrections, notes] = await injectSub();
+    expect(corrections).not.toContain(linked.rule);
+    expect(corrections).toContain(unlinked.rule);
+    expect(corrections).toContain(toneRule);
+    expect(notes).toContain(linked.rule);
+    expect(output).not.toContain(linked.bundleKey);
+    expect(output).not.toContain("covers");
+
+    process.env.WASURENAGUSA_GRADUATION = "off";
+    expect(related()).toEqual(allKeys);
+    expect(sessionStart()).toEqual(allKeys);
+  });
+
+  it.each(["coversから外す", "場面を無効にする"])("%sと夜にscene_unlinkedで取り消して差し込みに戻し、紐づけ直すと再卒業する", async (change) => {
+    migrateToV13();
+    process.env.WASURENAGUSA_GRADUATION = "on";
+    const { bundleKey, rule } = recordExplicitRule(storage, {
+      rule: "照合結果を確認する", scene: "照合結果を確認する", at: "2026-10-01T00:00:00.000Z",
+    });
+    const scenePath = join(tempDir, "scenes.json");
+    const linked = { ...verificationScene, covers: [bundleKey] };
+    writeFileSync(scenePath, JSON.stringify({ version: 1, scenes: [linked] }));
+    expect(await runNightlyGraduation()).toMatchObject({ graduatedCount: 1, newlyGraduated: 1 });
+    const injectedKeys = () => selectCorrectionInjections(storage, request({ query: rule })).rules.map((entry) => entry.bundleKey);
+    expect(injectedKeys()).not.toContain(bundleKey);
+
+    const unlinked = { ...linked };
+    if (change === "coversから外す") {
+      unlinked.covers = [];
+    } else {
+      unlinked.enabled = false;
+    }
+    writeFileSync(scenePath, JSON.stringify({ version: 1, scenes: [unlinked] }));
+    expect(await runNightlyGraduation()).toMatchObject({ candidateCount: 1, graduatedCount: 0, newlyGraduated: 0, revoked: 1 });
+    expect(storage.runCorrectionTransaction(({ db }) => db.prepare(
+      "SELECT revoked_at, revoke_reason FROM owner_correction_graduations WHERE bundle_key = ?",
+    ).all(bundleKey))).toEqual([{ revoked_at: expect.any(String), revoke_reason: "scene_unlinked" }]);
+    expect(injectedKeys()).toContain(bundleKey);
+
+    writeFileSync(scenePath, JSON.stringify({ version: 1, scenes: [linked] }));
+    // 紐づけが外れただけの取り消しは、紐づけ直せばまた卒業する（場面ファイルの書き損じを取り返せる）。
+    expect(await runNightlyGraduation()).toMatchObject({ candidateCount: 1, graduatedCount: 1, newlyGraduated: 1, revoked: 0 });
+    expect(injectedKeys()).not.toContain(bundleKey);
+  });
+
+  it.each(["correction_recur", "correction_record"])("%sの新根拠で即時に卒業を取り消し、強さを下げず差し込みに戻す", (tool) => {
+    migrateToV13();
+    process.env.WASURENAGUSA_GRADUATION = "on";
+    const { bundleKey, rule, scene } = recordExplicitRule(storage, {
+      rule: "照合結果を確認する", scene: "照合結果を確認する", at: "2026-10-01T00:00:00.000Z",
+    });
+    const graduatedAt = "2026-10-02T00:00:00.000Z";
+    expect(createCorrectionGraduationProposal(storage, {
+      at: graduatedAt, sourceHead: "a".repeat(40), scenes: [{ ...verificationScene, covers: [bundleKey] }],
+    })).toMatchObject({ graduatedCount: 1, newlyGraduated: 1 });
+    const injectedKeys = () => selectCorrectionInjections(storage, request({ query: rule })).rules.map((entry) => entry.bundleKey);
+    expect(injectedKeys()).not.toContain(bundleKey);
+    expect(findExplicitRules(storage, rule, "fixture-project").map((entry) => entry.bundle_key)).toEqual([bundleKey]);
+    const readStrength = () => storage.runCorrectionTransaction(({ db }) => db.prepare(`
+      SELECT b.intensity AS bundle, m.intensity AS memory
+      FROM owner_correction_bundles b JOIN memories m ON m.id = b.memory_id WHERE b.bundle_key = ?
+    `).get(bundleKey));
+    expect(readStrength()).toEqual({ bundle: 4, memory: 8 });
+
+    const addQuote = (quote: string, at: string) => {
+      if (tool === "correction_recur") {
+        expect(recurExplicitRule(storage, { query: rule, quote, at, project: "fixture-project" })).toMatchObject({ bundle_key: bundleKey });
+      } else {
+        expect(recordExplicitRule(storage, { rule, scene, quote, at })).toMatchObject({ bundleKey, created: false });
+      }
+    };
+    const revokedAt = "2026-10-03T00:00:00.000Z";
+    addQuote("新しい合成の原文", revokedAt);
+
+    const readRevocation = () => storage.runCorrectionTransaction(({ db }) => db.prepare(
+      "SELECT revoked_at, revoke_reason FROM owner_correction_graduations WHERE bundle_key = ?",
+    ).all(bundleKey));
+    expect(readRevocation()).toEqual([{ revoked_at: revokedAt, revoke_reason: "new_evidence" }]);
+    expect(injectedKeys()).toContain(bundleKey);
+    expect(readStrength()).toEqual({ bundle: 5, memory: 8 });
+
+    addQuote("さらに新しい合成の原文", "2026-10-04T00:00:00.000Z");
+    expect(readRevocation()).toEqual([{ revoked_at: revokedAt, revoke_reason: "new_evidence" }]);
+    expect(storage.runCorrectionTransaction(({ db }) => db.prepare(
+      "SELECT from_intensity, to_intensity, delta, at FROM owner_correction_strength_events WHERE bundle_key = ? AND reason = 'graduation_revoke'",
+    ).all(bundleKey))).toEqual([{ from_intensity: 4, to_intensity: 5, delta: 1, at: revokedAt }]);
+    expect(readStrength()).toEqual({ bundle: 5, memory: 8 });
   });
 
   it("開始時にtopicごとに巡回し、6件を超える常時規則を未到達にする", () => {

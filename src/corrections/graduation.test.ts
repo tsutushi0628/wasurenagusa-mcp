@@ -1,15 +1,17 @@
 import Database from "better-sqlite3";
-import { mkdtempSync, rmSync, writeFileSync } from "fs";
+import fc from "fast-check";
+import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initializeCorrectionSchema } from "../storage/correction-schema.js";
 import { migrateV11ToV12, migrateV12ToV13 } from "../storage/migration.js";
 import { SQLiteStorage } from "../storage/sqlite.js";
+import type { Scene } from "../scenes/store.js";
 import { persistCorrectionComplianceViolations } from "./compliance.js";
+import { EXPLICIT_TOPIC_KEY, recordExplicitRule } from "./explicit.js";
 import {
   createCorrectionGraduationProposal,
-  recordSuccessfulCorrectionGraduationImport,
   resolveGraduationMode,
 } from "./graduation.js";
 import { addCorrectionPrincipleMembers, confirmCorrectionPrinciple, createCorrectionPrinciple } from "./principles.js";
@@ -305,6 +307,94 @@ describe("owner correction graduation", () => {
     });
   }
 
+  function coveringScene(...covers: string[]): Scene {
+    return { id: "verification", title: "照合", applies: "照合作業", keywords: [], notes: ["照合結果を記録する"], enabled: true, covers };
+  }
+
+  it("固有の語がないexplicitも有効な場面に紐づけば卒業する", () => {
+    const { bundleKey } = recordExplicitRule(storage, {
+      rule: "する", scene: "照合する場面", at: "2026-10-01T00:00:00.000Z",
+    });
+
+    const result = createCorrectionGraduationProposal(storage, {
+      at: "2026-10-07T00:00:00.000Z", sourceHead: "a".repeat(40), scenes: [coveringScene(bundleKey)],
+    });
+
+    expect(result).toMatchObject({
+      candidateCount: 1, graduatedCount: 1, newlyGraduated: 1, revoked: 0,
+      proposal: { principles: [{ principle_key: bundleKey, topic_key: "explicit", delivery: "always", triggers: [] }] },
+    });
+  });
+
+  it("別のtopicの条件が付いた明示規則はinvalid_conditionsで飛ばす", () => {
+    const bundleKey = `oc:v2:${"1".repeat(64)}`;
+    addBundle({
+      bundleKey, topicKey: "verification", lifetimeKind: "inferred", confirmedAt: "2026-10-01T00:00:00.000Z",
+      ruleText: "する", requiredValues: { term: "照合" },
+    });
+    storage.runCorrectionTransaction(({ db }) => db.prepare("UPDATE owner_correction_bundles SET topic_key = ? WHERE bundle_key = ?")
+      .run(EXPLICIT_TOPIC_KEY, bundleKey));
+
+    const result = createCorrectionGraduationProposal(storage, {
+      at: "2026-10-07T00:00:00.000Z", sourceHead: "a".repeat(40), scenes: [coveringScene(bundleKey)],
+    });
+
+    expect(result).toMatchObject({
+      graduatedCount: 0, proposal: { principles: [] },
+      skipped: { unsupported_topic: 0, invalid_conditions: 1, unsafe_text: 0, other: 0 },
+    });
+  });
+
+  it("同じ場面で夜のジョブを繰り返しても卒業の行が増えない", () => {
+    const at = "2026-10-01T00:00:00.000Z";
+    const ownerKeys = [
+      recordExplicitRule(storage, { rule: "照合結果を記録する", scene: "照合作業", at }).bundleKey,
+      recordExplicitRule(storage, { rule: "実行ログを保存する", scene: "ログ確認", at }).bundleKey,
+    ];
+    const projectKey = recordExplicitRule(storage, { rule: "文書の口調を整える", scene: "文書作業", at, project: "synthetic-project" }).bundleKey;
+    const graduatedAt = "2026-10-07T00:00:00.000Z";
+    const readHistory = () => storage.runCorrectionTransaction(({ db }) => db.prepare(
+      "SELECT bundle_key, graduated_at, revoked_at FROM owner_correction_graduations ORDER BY bundle_key",
+    ).all());
+
+    fc.assert(fc.property(fc.array(fc.record({
+      enabled: fc.boolean(),
+      covers: fc.array(fc.constantFrom(...ownerKeys, projectKey)),
+    })), (definitions) => {
+      storage.runCorrectionTransaction(({ db }) => db.prepare("DELETE FROM owner_correction_graduations").run());
+      const scenes = definitions.map(({ enabled, covers }, index) => ({
+        ...coveringScene(...covers), id: `scene-${index}`, enabled,
+      }));
+      const expectedKeys = ownerKeys.filter((key) => definitions.some(({ enabled, covers }) => enabled && covers.includes(key))).sort();
+      const options = { at: graduatedAt, sourceHead: "a".repeat(40), scenes };
+
+      expect(createCorrectionGraduationProposal(storage, options)).toMatchObject({
+        candidateCount: 2, graduatedCount: expectedKeys.length, newlyGraduated: expectedKeys.length, revoked: 0,
+      });
+      expect(createCorrectionGraduationProposal(storage, { ...options, at: "2026-10-08T00:00:00.000Z" })).toMatchObject({
+        candidateCount: 2, graduatedCount: expectedKeys.length, newlyGraduated: 0, revoked: 0,
+      });
+      expect(readHistory()).toEqual(expectedKeys.map((bundleKey) => ({ bundle_key: bundleKey, graduated_at: graduatedAt, revoked_at: null })));
+    }));
+  });
+
+  it("根拠セッションのない束をその他として数え、別の候補を提案する", () => {
+    const invalidKey = `oc:v2:${"1".repeat(64)}`;
+    const eligibleKey = `oc:v2:${"2".repeat(64)}`;
+    for (const bundleKey of [invalidKey, eligibleKey]) {
+      addBundle({ bundleKey, topicKey: "verification", lifetimeKind: "inferred", confirmedAt: "2026-10-01T00:00:00.000Z" });
+    }
+    storage.runCorrectionTransaction(({ db }) => db.prepare("DELETE FROM owner_correction_evidence WHERE bundle_key = ?").run(invalidKey));
+
+    const result = createCorrectionGraduationProposal(storage, { at: "2026-10-07T00:00:00.000Z", sourceHead: "a".repeat(40) });
+
+    expect(result).toMatchObject({
+      candidateCount: 1, graduatedCount: 0,
+      skipped: { unsupported_topic: 0, invalid_conditions: 0, unsafe_text: 0, other: 1 },
+      proposal: { principles: [{ principle_key: eligibleKey }] },
+    });
+  });
+
   it("topic=principleとconditions=[]の原則を型未指定のscene提案にする", () => {
     const confirmedAt = "2026-09-28T00:00:00.000Z";
     const principleKey = `pr:v1:${"a".repeat(64)}`;
@@ -337,7 +427,7 @@ describe("owner correction graduation", () => {
     const proposal = createCorrectionGraduationProposal(storage, {
       at: "2026-10-07T00:00:00.000Z",
       sourceHead: "e".repeat(40),
-    });
+    })?.proposal;
     const entry = proposal?.principles.find((principle) => principle.principle_key === principleKey);
 
     expect(entry).toMatchObject({
@@ -366,7 +456,7 @@ describe("owner correction graduation", () => {
     const proposal = createCorrectionGraduationProposal(storage, {
       at: "2026-10-08T00:00:00.000Z",
       sourceHead: "a".repeat(40),
-    });
+    })?.proposal;
 
     expect(proposal?.principles.find((entry) => entry.principle_key === bundleKey)).toMatchObject({
       delivery: "scene",
@@ -405,7 +495,7 @@ describe("owner correction graduation", () => {
     const proposal = createCorrectionGraduationProposal(storage, {
       at: "2026-10-08T00:00:00.000Z",
       sourceHead: "a".repeat(40),
-    });
+    })?.proposal;
     const findTriggers = (bundleKey: string): string[] | undefined =>
       proposal?.principles.find((entry) => entry.principle_key === bundleKey)?.triggers;
 
@@ -418,7 +508,7 @@ describe("owner correction graduation", () => {
     { topicKey: "response_policy", ruleText: "おい質問に答えろ" },
     { topicKey: "unknown", ruleText: "データを確認する" },
     { topicKey: "unknown", ruleText: "する", requiredValues: { term: "データ" } },
-  ])("一般語だけの原則はカード化しないalwaysで出す: $topicKey / $ruleText", ({ topicKey, ruleText, requiredValues }) => {
+  ])("一般語だけの規則はalwaysで提案する: $topicKey / $ruleText", ({ topicKey, ruleText, requiredValues }) => {
     const confirmedAt = "2026-10-01T00:00:00.000Z";
     const questionRuleKey = `oc:v2:${"4".repeat(64)}`;
     addBundle({
@@ -433,7 +523,7 @@ describe("owner correction graduation", () => {
     const proposal = createCorrectionGraduationProposal(storage, {
       at: "2026-10-08T00:00:00.000Z",
       sourceHead: "a".repeat(40),
-    });
+    })?.proposal;
 
     expect(proposal?.principles.find((entry) => entry.principle_key === questionRuleKey)).toMatchObject({
       delivery: "always",
@@ -467,12 +557,14 @@ describe("owner correction graduation", () => {
     });
     addSettledEvent(principleKey, "2026-10-01T00:00:00.000Z");
 
-    const proposal = createCorrectionGraduationProposal(storage, {
+    const result = createCorrectionGraduationProposal(storage, {
       at: "2026-10-07T00:00:00.000Z",
       sourceHead: "f".repeat(40),
+      scenes: [coveringScene(principleKey)],
     });
 
-    expect(proposal?.principles.map((principle) => principle.principle_key)).not.toContain(principleKey);
+    expect(result?.proposal.principles.map((principle) => principle.principle_key)).not.toContain(principleKey);
+    expect(result).toMatchObject({ graduatedCount: 0, newlyGraduated: 0 });
   });
 
   it("候補の構成元を持つ原則は5session・3日でH1に守られた実績があれば卒業する", () => {
@@ -498,9 +590,10 @@ describe("owner correction graduation", () => {
     if (settledEvent === undefined) throw new Error("synthetic H1 history did not settle");
     expect(JSON.parse(settledEvent.basis)).toMatchObject({ signal: "settled", sessionCount: 5, dayCount: 3 });
 
-    const proposal = createCorrectionGraduationProposal(storage, {
+    const result = createCorrectionGraduationProposal(storage, {
       at: "2026-10-07T00:00:00.000Z",
       sourceHead: "a".repeat(40),
+      scenes: [coveringScene(principleKey)],
     });
     const sourceStatuses = storage.runCorrectionTransaction(({ db }) => db.prepare(`
       SELECT bundle.status AS bundle_status, version.status AS version_status
@@ -510,12 +603,13 @@ describe("owner correction graduation", () => {
       WHERE bundle.bundle_key = ?
     `).get(memberKey) as { bundle_status: string; version_status: string });
 
-    expect(proposal?.principles.find((principle) => principle.principle_key === principleKey)).toMatchObject({
+    expect(result?.proposal.principles.find((principle) => principle.principle_key === principleKey)).toMatchObject({
       topic_key: "principle",
       delivery: "scene",
       triggers: expect.arrayContaining(["工程略号"]),
       evidence: { sessions: 2, days: 1, injected_sessions: 2, failures_after_injection: 0, violations: 0 },
     });
+    expect(result).toMatchObject({ graduatedCount: 1, newlyGraduated: 1 });
     expect(sourceStatuses).toEqual({ bundle_status: "candidate", version_status: "candidate" });
   });
 
@@ -528,7 +622,7 @@ describe("owner correction graduation", () => {
     const proposal = createCorrectionGraduationProposal(storage, {
       at: "2026-10-07T00:00:00.000Z",
       sourceHead: "c".repeat(40),
-    });
+    })?.proposal;
 
     expect(proposal?.principles.map((principle) => principle.principle_key)).toContain(principleKey);
     const settledEvents = storage.runCorrectionTransaction(({ db }) => db.prepare(`
@@ -538,7 +632,7 @@ describe("owner correction graduation", () => {
     expect(settledEvents).toEqual([]);
   });
 
-  it("H1で閾値以上守られた後に直近failureがあれば卒業しない", () => {
+  it("直近failureがある原則も候補に載り、場面との紐づけがなければ卒業しない", () => {
     const confirmedAt = "2026-09-20T00:00:00.000Z";
     const memberKey = `oc:v2:${"e".repeat(64)}`;
     const principleKey = addCandidatePrinciple(memberKey, confirmedAt);
@@ -568,12 +662,13 @@ describe("owner correction graduation", () => {
     )).toBe(1);
     runStrengthJob(storage, { now: "2026-10-04T02:00:00.000Z", mode: "on" });
 
-    const proposal = createCorrectionGraduationProposal(storage, {
+    const result = createCorrectionGraduationProposal(storage, {
       at: "2026-10-07T00:00:00.000Z",
       sourceHead: "d".repeat(40),
     });
 
-    expect(proposal?.principles.map((principle) => principle.principle_key)).toContain(principleKey);
+    expect(result?.proposal.principles.map((principle) => principle.principle_key)).toContain(principleKey);
+    expect(result).toMatchObject({ graduatedCount: 0, newlyGraduated: 0 });
   });
 
   it("settledなし・確定後7日未満でもconfirmed owner継続束を提案する", () => {
@@ -588,7 +683,7 @@ describe("owner correction graduation", () => {
     const proposal = createCorrectionGraduationProposal(storage, {
       at: "2026-10-08T00:00:00.000Z",
       sourceHead: "a".repeat(40),
-    });
+    })?.proposal;
 
     expect(proposal?.principles.find((principle) => principle.principle_key === bundleKey)).toMatchObject({
       delivery: "scene",
@@ -605,7 +700,7 @@ describe("owner correction graduation", () => {
     expect(settledEvents).toEqual([]);
   });
 
-  it("project可視・model_routing・取消・期限切れ・係争は提案しない", () => {
+  it("場面がカバーしていてもproject可視・model_routing・取消・期限切れ・係争は提案も卒業もしない", () => {
     const confirmedAt = "2026-10-05T00:00:00.000Z";
     const eligibleKey = `oc:v2:${"1".repeat(64)}`;
     const projectKey = `oc:v2:${"2".repeat(64)}`;
@@ -630,11 +725,12 @@ describe("owner correction graduation", () => {
       db.prepare("UPDATE owner_correction_versions SET status = 'disputed' WHERE bundle_key = ?").run(disputedKey);
     });
 
-    const proposal = createCorrectionGraduationProposal(storage, {
+    const result = createCorrectionGraduationProposal(storage, {
       at: "2026-10-08T00:00:00.000Z",
       sourceHead: "b".repeat(40),
+      scenes: [coveringScene(eligibleKey, projectKey, routingKey, cancelledKey, expiredKey, disputedKey)],
     });
-    const keys = proposal?.principles.map((principle) => principle.principle_key) ?? [];
+    const keys = result?.proposal.principles.map((principle) => principle.principle_key) ?? [];
 
     expect(keys).toContain(eligibleKey);
     expect(keys).not.toContain(projectKey);
@@ -642,6 +738,9 @@ describe("owner correction graduation", () => {
     expect(keys).not.toContain(cancelledKey);
     expect(keys).not.toContain(expiredKey);
     expect(keys).not.toContain(disputedKey);
+    expect(storage.runCorrectionTransaction(({ db }) => db.prepare(
+      "SELECT bundle_key FROM owner_correction_graduations",
+    ).all())).toEqual([{ bundle_key: eligibleKey }]);
   });
 
   it("settledな原則をscene提案に載せ、routing・taskの寿命は載せず、提案に生根拠を含めない", () => {
@@ -758,7 +857,7 @@ describe("owner correction graduation", () => {
     const proposal = createCorrectionGraduationProposal(storage, {
       at: "2026-10-07T00:00:00.000Z",
       sourceHead: "a".repeat(40),
-    });
+    })?.proposal;
 
     expect(proposal).toMatchObject({ schema: 1, generated_at: "2026-10-07T00:00:00.000Z" });
     expect(proposal?.principles).toHaveLength(5);
@@ -791,7 +890,7 @@ describe("owner correction graduation", () => {
     expect(serialized).not.toContain(SYNTHETIC_SECRET_LIKE);
   });
 
-  it("卒業後の新根拠で取り消し、強度を上げ、次の提案から外す", () => {
+  it("場面へ卒業した原則を構成元の新根拠で夜に取り消し、強度を上げる", () => {
     const confirmedAt = "2026-09-28T00:00:00.000Z";
     const settledAt = "2026-10-01T00:00:00.000Z";
     const principleKey = `pr:v1:${"b".repeat(64)}`;
@@ -813,22 +912,20 @@ describe("owner correction graduation", () => {
     });
     addSettledEvent(principleKey, settledAt);
 
+    const scenes = [coveringScene(principleKey)];
     const initial = createCorrectionGraduationProposal(storage, {
       at: "2026-10-07T00:00:00.000Z",
       sourceHead: "b".repeat(40),
+      scenes,
     });
-    expect(initial?.principles.map((entry) => entry.principle_key)).toContain(principleKey);
-    const knowledgePath = join(tempDir, "jev-knowledge.json");
-    writeFileSync(knowledgePath, JSON.stringify({
-      version: 1,
-      cards: [{ id: "g-synthetic", evidence_ids: [principleKey] }],
-    }), "utf8");
-    recordSuccessfulCorrectionGraduationImport(storage, initial!, knowledgePath, "2026-10-07T00:00:00.000Z");
+    expect(initial?.proposal.principles.map((entry) => entry.principle_key)).toContain(principleKey);
+    expect(initial).toMatchObject({ graduatedCount: 1, newlyGraduated: 1, revoked: 0 });
     addNewEvidence(memberKey, "2026-10-08T00:00:00.000Z");
 
     const afterEvidence = createCorrectionGraduationProposal(storage, {
       at: "2026-10-08T01:00:00.000Z",
       sourceHead: "c".repeat(40),
+      scenes,
     });
     const record = storage.runCorrectionTransaction(({ db }) => db.prepare(`
       SELECT revoked_at, revoke_reason FROM owner_correction_graduations WHERE bundle_key = ?
@@ -841,7 +938,8 @@ describe("owner correction graduation", () => {
       WHERE bundle_key = ? AND reason = 'graduation_revoke'
     `).get(principleKey) as { delta: number; basis: string });
 
-    expect(afterEvidence?.principles.map((entry) => entry.principle_key)).not.toContain(principleKey);
+    expect(afterEvidence?.proposal.principles.map((entry) => entry.principle_key)).not.toContain(principleKey);
+    expect(afterEvidence).toMatchObject({ graduatedCount: 0, newlyGraduated: 0, revoked: 1 });
     expect(record).toMatchObject({ revoked_at: "2026-10-08T01:00:00.000Z", revoke_reason: "new_evidence" });
     expect(intensity.intensity).toBe(4);
     expect(strengthEvent.delta).toBe(1);
@@ -853,7 +951,10 @@ describe("owner correction graduation", () => {
     const principleKey = `pr:v1:${"1".repeat(64)}`;
     const memberKey = `oc:v2:${"2".repeat(64)}`;
     addBundle({ bundleKey: principleKey, topicKey: "verification", lifetimeKind: "inferred", confirmedAt });
-    addBundle({ bundleKey: memberKey, topicKey: "verification", lifetimeKind: "inferred", confirmedAt });
+    addBundle({
+      bundleKey: memberKey, topicKey: "expression_policy", lifetimeKind: "inferred", confirmedAt,
+      ruleText: "略号を使わない合成規則",
+    });
     storage.runCorrectionTransaction(({ db }) => {
       db.prepare(`
         INSERT INTO owner_correction_principle_members (
@@ -866,7 +967,9 @@ describe("owner correction graduation", () => {
     expect(() => createCorrectionGraduationProposal(storage, {
       at: "2026-10-07T00:00:00.000Z",
       sourceHead: "d".repeat(40),
-    }, () => {
+      scenes: [coveringScene(principleKey)],
+    }, (proposal) => {
+      expect(proposal.principles.map(({ principle_key }) => principle_key)).toContain(principleKey);
       throw new Error("synthetic file write failure");
     })).toThrow("synthetic file write failure");
     const records = storage.runCorrectionTransaction(({ db }) => db.prepare(`

@@ -3,6 +3,7 @@ import { readCorrectionFeatureModes, type CorrectionFeatureModes } from "./envir
 import { correctionPrincipleCandidateFilter } from "./principles.js";
 import { extractShortCjkTokens, SQLiteStorage, tokenizeForFts } from "../storage/sqlite.js";
 import { rankExplicitRules } from "./explicit.js";
+import { correctionGraduationExclusionSql } from "./graduation.js";
 
 interface CorrectionPrincipleExclusion {
   sql: string;
@@ -557,7 +558,11 @@ export function retrieveCorrectionCandidates(
   const topicKeys = [...new Set([...inferCorrectionTopicKeys(input.query), ...(input.topicKeys ?? [])])];
 
   storage.runCorrectionTransaction(({ db }) => {
-    const exclusion = correctionPrincipleCandidateFilter(db as Database.Database, input.at, "b", featureModes.principles);
+    const principleExclusion = correctionPrincipleCandidateFilter(db as Database.Database, input.at, "b", featureModes.principles);
+    const exclusion = {
+      ...principleExclusion,
+      sql: principleExclusion.sql + correctionGraduationExclusionSql(db, featureModes.graduation),
+    };
     const intensitySql = correctionEffectiveIntensitySql(db, featureModes.strength);
     alwaysOn = readAlwaysOnRules(db, input, exclusion, intensitySql);
     if (ownerScopeBehaviorEnabled) {
@@ -565,11 +570,13 @@ export function retrieveCorrectionCandidates(
     }
     projectRules = readProjectRules(db, input, exclusion, intensitySql);
     if (candidateInjectionEnabled) {
-      candidates = readCandidateRules(db, input, exclusion, ownerScopeBehaviorEnabled);
+      candidates = readCandidateRules(db, input, principleExclusion, ownerScopeBehaviorEnabled);
     }
     topicRules = readTopicRules(db, topicKeys, input, exclusion, intensitySql);
     const explicitEligible = input.trigger === undefined || input.trigger === "prompt" || input.trigger === "refresh";
-    explicitRules = (explicitEligible ? rankExplicitRules(db, { query: input.query, project: input.project, limit: 8 }) : []).map((rule) => ({
+    explicitRules = (explicitEligible ? rankExplicitRules(db, {
+      query: input.query, project: input.project, limit: 8, graduationMode: featureModes.graduation,
+    }) : []).map((rule) => ({
       bundleKey: rule.bundleKey, version: rule.version, title: rule.scene, ruleText: rule.ruleText, topicKey: "explicit",
       conditionKey: "", visibility: rule.visibility, project: rule.project, scope: "general", intensity: 4,
       sessionCount: rule.occurrenceCount, lastSeenAt: rule.lastSeenAt, expiresAt: null, lifetimeKind: "inferred",

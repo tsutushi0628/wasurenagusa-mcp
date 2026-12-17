@@ -1,14 +1,18 @@
 import Database from "better-sqlite3";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join, resolve } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { recordExplicitRule, renderRulesForSubagent } from "../corrections/explicit.js";
 import * as graduation from "../corrections/graduation.js";
 import { initializeCorrectionSchema } from "../storage/correction-schema.js";
 import { migrateV11ToV12, migrateV12ToV13 } from "../storage/migration.js";
 import { SQLiteStorage } from "../storage/sqlite.js";
 import { parseGraduationExportArguments, runGraduationExportCli } from "./graduation-export.js";
+
+const RECORDED_AT = "2026-10-01T00:00:00.000Z";
+const scene = { id: "verification", title: "照合", applies: "照合作業", notes: ["照合結果を記録する"] };
 
 describe("graduation export CLI", () => {
   let tempDir: string;
@@ -38,9 +42,11 @@ describe("graduation export CLI", () => {
     migrateV11ToV12(db);
     db.close();
     process.env.WASURENAGUSA_MEMORY_PATH = memoryPath;
+    vi.stubEnv("WASURENAGUSA_SCENES_PATH", "");
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(tempDir, { recursive: true, force: true });
     if (previousMode === undefined) delete process.env.WASURENAGUSA_GRADUATION;
     else process.env.WASURENAGUSA_GRADUATION = previousMode;
@@ -60,17 +66,28 @@ describe("graduation export CLI", () => {
     db.close();
   }
 
-  function writeImporter(source: string): string {
-    const importerPath = join(tempDir, "synthetic-jev-import.cjs");
-    writeFileSync(importerPath, source, "utf8");
-    return importerPath;
+  function recordRule(rule: string): string {
+    const storage = SQLiteStorage.openExistingForHook(join(memoryPath, "memory.db"), { mode: "correction" });
+    try {
+      return recordExplicitRule(storage, { rule, scene: scene.applies, quote: "合成のオーナー原文", at: RECORDED_AT }).bundleKey;
+    } finally {
+      storage.close();
+    }
   }
 
-  function graduationCount(): number {
+  function runChild(args: string[] = []) {
+    const env: NodeJS.ProcessEnv = { ...process.env, WASURENAGUSA_GRADUATION: "on" };
+    delete env.MEMORY_DIR;
+    return spawnSync(process.execPath, [
+      "--no-warnings", "--loader", "ts-node/esm", "src/cli/graduation-export.ts", ...args,
+    ], { cwd: resolve("."), env, encoding: "utf8" });
+  }
+
+  function readGraduations(): unknown[] {
     const db = new Database(join(memoryPath, "memory.db"), { readonly: true });
-    const row = db.prepare("SELECT COUNT(*) AS count FROM owner_correction_graduations").get() as { count: number };
+    const rows = db.prepare("SELECT bundle_key, revoked_at FROM owner_correction_graduations ORDER BY bundle_key").all();
     db.close();
-    return row.count;
+    return rows;
   }
 
   it("accepts one output path and rejects unsupported arguments", () => {
@@ -81,21 +98,23 @@ describe("graduation export CLI", () => {
     expect(() => parseGraduationExportArguments(["--unknown"])).toThrow("unsupported graduation-export argument");
   });
 
-  it("defaults to off and writes no file", () => {
+  it("defaults to off and writes no file", async () => {
     delete process.env.WASURENAGUSA_GRADUATION;
 
-    const result = runGraduationExportCli(["--out", outputPath]);
+    const result = await runGraduationExportCli(["--out", outputPath]);
 
-    expect(result).toMatchObject({ mode: "off", status: "disabled", principleCount: 0 });
+    expect(result).toMatchObject({
+      mode: "off", status: "disabled", candidateCount: 0, graduatedCount: 0, newlyGraduated: 0, revoked: 0,
+    });
     expect(existsSync(outputPath)).toBe(false);
   });
 
-  it("does nothing to a schema v12 database when enabled", () => {
+  it("does nothing to a schema v12 database when enabled", async () => {
     process.env.WASURENAGUSA_GRADUATION = "on";
 
-    const result = runGraduationExportCli(["--out", outputPath]);
+    const result = await runGraduationExportCli(["--out", outputPath]);
 
-    expect(result).toMatchObject({ mode: "on", status: "schema_unavailable", principleCount: 0 });
+    expect(result).toMatchObject({ mode: "on", status: "schema_unavailable", candidateCount: 0, graduatedCount: 0 });
     expect(existsSync(outputPath)).toBe(false);
     const db = new Database(join(memoryPath, "memory.db"), { readonly: true });
     const version = db.prepare("SELECT MAX(version) AS version FROM schema_version").get() as { version: number };
@@ -103,78 +122,123 @@ describe("graduation export CLI", () => {
     db.close();
   });
 
-  it("onは提案を書いた後にJev取込を実行する", () => {
+  it("offは有効な卒業があっても記録を変えず提案を書かない", async () => {
+    process.env.WASURENAGUSA_GRADUATION = "off";
+    migrateToV13();
+    const activeKey = recordRule("照合結果を記録する");
+    const db = new Database(join(memoryPath, "memory.db"));
+    db.prepare("INSERT INTO owner_correction_graduations (bundle_key, graduated_at, proposal_hash) VALUES (?, ?, ?)")
+      .run(activeKey, "2026-09-30T00:00:00.000Z", "synthetic-hash");
+    db.close();
+
+    expect(await runGraduationExportCli(["--out", outputPath])).toMatchObject({
+      mode: "off", status: "disabled", candidateCount: 0, newlyGraduated: 0, revoked: 0,
+    });
+    expect(existsSync(outputPath)).toBe(false);
+    expect(readGraduations()).toEqual([{ bundle_key: activeKey, revoked_at: null }]);
+  });
+
+  it("取込の環境変数が設定されていても取込プロセスを起動しない", async () => {
     process.env.WASURENAGUSA_GRADUATION = "on";
     migrateToV13();
-    const importerPath = writeImporter([
-      'const { readFileSync, writeFileSync } = require("node:fs");',
-      'const graduationPath = process.argv[process.argv.indexOf("--graduation") + 1];',
-      'const outputPath = process.argv[process.argv.indexOf("--out") + 1];',
-      'if (!graduationPath || !outputPath) process.exit(8);',
-      'JSON.parse(readFileSync(graduationPath, "utf8"));',
-      'writeFileSync(outputPath, JSON.stringify({ version: 1, cards: [] }));',
-    ].join("\n"));
+    const importerPath = join(tempDir, "synthetic-jev-import.cjs");
+    const markerPath = join(tempDir, "importer-started");
+    writeFileSync(importerPath, 'require("node:fs").writeFileSync(require("node:path").join(__dirname, "importer-started"), "");');
     process.env.WASURENAGUSA_JEV_IMPORT_CMD = `${process.execPath} ${importerPath}`;
     process.env.WASURENAGUSA_JEV_IMPORT_OUT = join(tempDir, "jev-knowledge.graduated.json");
 
-    const result = runGraduationExportCli(["--out", outputPath]);
+    const result = await runGraduationExportCli(["--out", outputPath]);
 
-    expect(result).toMatchObject({ mode: "on", status: "written", importStatus: "imported" });
-    expect(existsSync(process.env.WASURENAGUSA_JEV_IMPORT_OUT)).toBe(true);
-    expect(graduationCount()).toBe(0);
-  });
-
-  it("取込失敗はstderrへ理由を出し、反映記録を作らない", () => {
-    process.env.WASURENAGUSA_GRADUATION = "on";
-    migrateToV13();
-    const importerPath = writeImporter([
-      'process.stderr.write("synthetic importer failure");',
-      "process.exit(7);",
-    ].join("\n"));
-    process.env.WASURENAGUSA_JEV_IMPORT_CMD = `${process.execPath} ${importerPath}`;
-    process.env.WASURENAGUSA_JEV_IMPORT_OUT = join(tempDir, "jev-knowledge.graduated.json");
-    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-
-    const result = runGraduationExportCli(["--out", outputPath]);
-
-    expect(result).toMatchObject({ mode: "on", status: "written", importStatus: "failed" });
-    expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining("synthetic importer failure"));
-    expect(graduationCount()).toBe(0);
-    stderrSpy.mockRestore();
-  });
-
-  it("取込コマンド未設定では反映記録を作らない", () => {
-    process.env.WASURENAGUSA_GRADUATION = "on";
-    migrateToV13();
-    delete process.env.WASURENAGUSA_JEV_IMPORT_CMD;
-    process.env.WASURENAGUSA_JEV_IMPORT_OUT = join(tempDir, "jev-knowledge.graduated.json");
-    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-
-    const result = runGraduationExportCli(["--out", outputPath]);
-
-    expect(result).toMatchObject({ mode: "on", status: "written", importStatus: "not_configured" });
-    expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining("WASURENAGUSA_JEV_IMPORT_CMD is not configured"));
+    expect(existsSync(markerPath)).toBe(false);
     expect(existsSync(process.env.WASURENAGUSA_JEV_IMPORT_OUT)).toBe(false);
-    expect(graduationCount()).toBe(0);
-    stderrSpy.mockRestore();
+    expect(result).toMatchObject({ mode: "on", status: "written", candidateCount: 0, graduatedCount: 0 });
+    expect(result).not.toHaveProperty("importStatus");
+    expect(readGraduations()).toEqual([]);
   });
 
-  it("shadowは提案だけを書き、取込を呼ばない", () => {
+  it("壊れた3束を理由別に数え、有効な束を提案して終了コード0を返す", () => {
+    process.env.WASURENAGUSA_GRADUATION = "on";
+    migrateToV13();
+
+    const validText = "照合結果を記録する";
+    const unsafeText = "https://synthetic.invalid/private を転記する";
+    const invalidText = "処理結果を添える";
+    const unsupportedText = "入出力を比較する";
+    const validKey = recordRule(validText);
+    const unsafeKey = recordRule(unsafeText);
+    const invalidKey = recordRule(invalidText);
+    const unsupportedKey = recordRule(unsupportedText);
+    const db = new Database(join(memoryPath, "memory.db"));
+    db.prepare("UPDATE owner_correction_versions SET conditions = ? WHERE bundle_key = ?").run("{", invalidKey);
+    db.prepare("UPDATE owner_correction_bundles SET topic_key = ? WHERE bundle_key = ?").run("unsupported-test-topic", unsupportedKey);
+    db.close();
+    writeFileSync(join(memoryPath, "scenes.json"), JSON.stringify({
+      version: 1, scenes: [{ ...scene, covers: [validKey, unsafeKey, invalidKey, unsupportedKey] }],
+    }));
+
+    const result = runChild(["--out", outputPath]);
+
+    expect(result.error).toBeUndefined();
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    expect(result.stdout.trimEnd().split("\n")).toHaveLength(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      mode: "on", status: "written", candidateCount: 1, graduatedCount: 1, newlyGraduated: 1, revoked: 0,
+      skipped: { unsupported_topic: 1, invalid_conditions: 1, unsafe_text: 1, other: 0 },
+    });
+    for (const value of [validKey, unsafeKey, invalidKey, unsupportedKey, validText, unsafeText, invalidText, unsupportedText, "合成のオーナー原文"]) {
+      expect(result.stdout).not.toContain(value);
+    }
+    expect(JSON.parse(readFileSync(outputPath, "utf8")).principles).toMatchObject([{ principle_key: validKey }]);
+    expect(readGraduations()).toEqual([{ bundle_key: validKey, revoked_at: null }]);
+  });
+
+  it.each(["coversなし", "scenes.jsonなし"])("%sでは卒業せず関連する指摘を出し続ける", async (input) => {
+    process.env.WASURENAGUSA_GRADUATION = "on";
+    migrateToV13();
+    const rule = "照合結果を記録する";
+    recordRule(rule);
+    if (input === "coversなし") {
+      writeFileSync(join(memoryPath, "scenes.json"), JSON.stringify({ version: 1, scenes: [scene] }));
+    }
+
+    const result = await runGraduationExportCli(["--out", outputPath]);
+
+    expect(result).toMatchObject({
+      mode: "on", status: "written", candidateCount: 1, graduatedCount: 0, newlyGraduated: 0, revoked: 0,
+    });
+    expect(readGraduations()).toEqual([]);
+    const storage = SQLiteStorage.openExistingForHook(join(memoryPath, "memory.db"), { mode: "correction" });
+    try {
+      expect(renderRulesForSubagent(storage, { project: "fixture-project", query: rule })).toContain(rule);
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("shadowは提案だけを書き、卒業の追加も取り消しもしない", async () => {
     process.env.WASURENAGUSA_GRADUATION = "shadow";
     migrateToV13();
-    const importerPath = writeImporter("process.exit(7);");
-    process.env.WASURENAGUSA_JEV_IMPORT_CMD = `${process.execPath} ${importerPath}`;
-    process.env.WASURENAGUSA_JEV_IMPORT_OUT = join(tempDir, "jev-knowledge.graduated.json");
+    const activeKey = recordRule("照合結果を記録する");
+    const coveredKey = recordRule("実行ログを保存する");
+    const db = new Database(join(memoryPath, "memory.db"));
+    db.prepare("INSERT INTO owner_correction_graduations (bundle_key, graduated_at, proposal_hash) VALUES (?, ?, ?)")
+      .run(activeKey, "2026-09-30T00:00:00.000Z", "synthetic-hash");
+    db.close();
+    writeFileSync(join(memoryPath, "scenes.json"), JSON.stringify({
+      version: 1, scenes: [{ ...scene, covers: [coveredKey] }],
+    }));
 
-    const result = runGraduationExportCli(["--out", outputPath]);
+    const result = await runGraduationExportCli(["--out", outputPath]);
 
-    expect(result).toMatchObject({ mode: "shadow", status: "written", importStatus: "shadow" });
+    expect(result).toMatchObject({
+      mode: "shadow", status: "written", candidateCount: 2, graduatedCount: 1, newlyGraduated: 0, revoked: 0,
+    });
     expect(existsSync(outputPath)).toBe(true);
-    expect(existsSync(process.env.WASURENAGUSA_JEV_IMPORT_OUT)).toBe(false);
-    expect(graduationCount()).toBe(0);
+    expect(readGraduations()).toEqual([{ bundle_key: activeKey, revoked_at: null }]);
   });
 
-  it.each([{ types: [] }, { types: ["a07"] }])("提案の型指定をそのまま書き出す: $types", ({ types }) => {
+  it.each([{ types: [] }, { types: ["a07"] }])("提案の型指定をそのまま書き出す: $types", async ({ types }) => {
     process.env.WASURENAGUSA_GRADUATION = "shadow";
     migrateToV13();
     const proposal: graduation.CorrectionGraduationProposal = {
@@ -196,13 +260,16 @@ describe("graduation export CLI", () => {
       .mockImplementation((_storage, _options, writeProposal) => {
         if (writeProposal === undefined) throw new Error("synthetic proposal writer is required");
         writeProposal(proposal);
-        return proposal;
+        return {
+          proposal, candidateCount: 1, graduatedCount: 0, newlyGraduated: 0, revoked: 0,
+          skipped: { unsupported_topic: 0, invalid_conditions: 0, unsafe_text: 0, other: 0 },
+        };
       });
     try {
-      const result = runGraduationExportCli(["--out", outputPath]);
+      const result = await runGraduationExportCli(["--out", outputPath]);
       const exported: graduation.CorrectionGraduationProposal = JSON.parse(readFileSync(outputPath, "utf8"));
 
-      expect(result).toMatchObject({ mode: "shadow", status: "written", principleCount: 1 });
+      expect(result).toMatchObject({ mode: "shadow", status: "written", candidateCount: 1 });
       expect(exported.principles[0].types).toEqual(types);
     } finally {
       proposalSpy.mockRestore();
@@ -210,28 +277,14 @@ describe("graduation export CLI", () => {
   });
 
   it("WASURENAGUSA_MEMORY_PATHだけを指定した子CLIが保存先のmemory.dbを開く", () => {
-    const childEnv = {
-      ...process.env,
-      WASURENAGUSA_MEMORY_PATH: memoryPath,
-      WASURENAGUSA_CORRECTION_LOOP: "on",
-      WASURENAGUSA_GRADUATION: "on",
-    };
-    delete childEnv.MEMORY_DIR;
+    const result = runChild();
 
-    const output = execFileSync(process.execPath, [
-      "--loader",
-      "ts-node/esm",
-      "src/cli/graduation-export.ts",
-    ], {
-      cwd: resolve("."),
-      env: childEnv,
-      encoding: "utf8",
-    });
-
-    expect(JSON.parse(output.trim())).toMatchObject({
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
       mode: "on",
       status: "schema_unavailable",
-      principles: 0,
+      candidateCount: 0,
+      graduatedCount: 0,
     });
   });
 });

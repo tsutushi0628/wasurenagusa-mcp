@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import type Database from "better-sqlite3";
+import type { Scene } from "../scenes/store.js";
 import { CORRECTION_PRINCIPLES_SCHEMA_VERSION } from "../storage/correction-schema.js";
 import { getSchemaVersion } from "../storage/schema.js";
 import type { SQLiteStorage } from "../storage/sqlite.js";
-import { hasCorrectionComplianceCheckerForPrinciple } from "./compliance.js";
+import { hasCorrectionComplianceCheckerForPrinciple, tableExists } from "./compliance.js";
+import { readEnvironmentMode, type CorrectionGraduationMode } from "./environment-mode.js";
+import { EXPLICIT_TOPIC_KEY } from "./explicit.js";
 import { parseCorrectionRuleInput } from "./rule-template.js";
 import { getStrengthBaseIntensity } from "./strength.js";
-import { readEnvironmentMode } from "./environment-mode.js";
 
 const PRINCIPLE_PREFIX = "pr:v1:";
 const TOPIC_TRIGGERS: Record<string, readonly string[]> = {
@@ -29,9 +30,7 @@ const RULE_TEXT_GENERIC_WORDS = [
   "規則", "原則", "ルール", "適用", "方法", "内容", "条件", "対象", "処理", "対応",
   "作成", "実行", "利用", "提供", "記載", "共通", "全員",
 ] as const;
-// Jev 取込（firebase-kit .claude/hooks/scripts/extract-jev-knowledge.py の GENERIC_TRIGGERS）が
-// 引き金語として捨てる語に、卒業カードの場面を特定できない語を加えて除く。
-const JEV_GENERIC_TRIGGERS: ReadonlySet<string> = new Set([
+const GENERIC_TRIGGERS: ReadonlySet<string> = new Set([
   "ある", "いる", "お願い", "お願いする", "これ", "ください", "こと", "する", "した", "して", "できる",
   "それ", "ため", "なる", "もの", "作業", "対応", "内容", "方法", "情報", "確認", "質問", "回答",
   "返答", "必要", "問題", "場合", "今回", "利用", "実装", "設計", "検討", "設定", "結果", "処理",
@@ -45,7 +44,7 @@ const SECRET_VALUE = /(?:\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\bsk-[A
 const PATH_VALUE = /(?:^|[\s"'(])(?:\/|~\/|\.\.?\/|[A-Za-z]:[\\/])[^\s"')]+|\b[\p{L}\p{N}_.-]+[\\/][\p{L}\p{N}_.\\/-]+|\.[A-Za-z0-9_-]{1,12}(?:\s|$)/u;
 const UNSAFE_PROPOSAL_TEXT = /[\u0000-\u001f\u007f]|https?:\/\/|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/iu;
 
-export type GraduationMode = "off" | "shadow" | "on";
+export type GraduationMode = CorrectionGraduationMode;
 export type GraduationDelivery = "scene" | "always";
 
 export interface CorrectionGraduationEvidence {
@@ -77,9 +76,45 @@ export interface CorrectionGraduationProposal {
 export interface CorrectionGraduationProposalOptions {
   at: string;
   sourceHead: string;
+  scenes?: readonly Scene[];
 }
 
 export type CorrectionGraduationProposalWriter = (proposal: CorrectionGraduationProposal) => void;
+
+interface GraduationSkipCounts {
+  unsupported_topic: number;
+  invalid_conditions: number;
+  unsafe_text: number;
+  other: number;
+}
+
+export interface CorrectionGraduationCounts {
+  candidateCount: number;
+  graduatedCount: number;
+  newlyGraduated: number;
+  revoked: number;
+  skipped: GraduationSkipCounts;
+}
+
+interface CorrectionGraduationResult extends CorrectionGraduationCounts {
+  proposal: CorrectionGraduationProposal;
+}
+
+class GraduationEntryError extends Error {
+  constructor(readonly reason: keyof GraduationSkipCounts) {
+    super(reason);
+  }
+}
+
+export function emptyCorrectionGraduationCounts(): CorrectionGraduationCounts {
+  return {
+    candidateCount: 0,
+    graduatedCount: 0,
+    newlyGraduated: 0,
+    revoked: 0,
+    skipped: { unsupported_topic: 0, invalid_conditions: 0, unsafe_text: 0, other: 0 },
+  };
+}
 
 interface GraduationBundleRow {
   bundle_key: string;
@@ -111,6 +146,20 @@ interface GraduationHistoryRow {
   bundle_key: string;
   graduated_at: string;
   revoked_at: string | null;
+  revoke_reason: string | null;
+}
+
+// 場面との紐づけが外れただけの取り消しは、紐づけ直せばまた卒業できる（場面ファイルの書き損じや
+// 一時的な読み取り失敗を取り返しのつくものにする）。新しい根拠による取り消しは再卒業させない。
+const REGRADUATABLE_REVOKE_REASONS = new Set(["scene_unlinked", "jev_import_replaced"]);
+
+function readRegraduationBlockedKeys(history: readonly GraduationHistoryRow[]): Set<string> {
+  const blocked = new Set<string>();
+  for (const row of history) {
+    if (row.revoked_at === null) continue;
+    if (row.revoke_reason === null || !REGRADUATABLE_REVOKE_REASONS.has(row.revoke_reason)) blocked.add(row.bundle_key);
+  }
+  return blocked;
 }
 
 interface RevokedGraduationRow {
@@ -215,8 +264,25 @@ export function resolveGraduationMode(raw: string | undefined): GraduationMode {
   });
 }
 
-export function isCorrectionGraduationEnabled(): boolean {
-  return resolveGraduationMode(process.env.WASURENAGUSA_GRADUATION) !== "off";
+export function isCorrectionGraduationEnabled(mode = resolveGraduationMode(process.env.WASURENAGUSA_GRADUATION)): boolean {
+  return mode !== "off";
+}
+
+function hasGraduationTable(db: Pick<Database.Database, "prepare">): boolean {
+  return tableExists(db as Database.Database, "owner_correction_graduations");
+}
+
+export function correctionGraduationExclusionSql(
+  db: Pick<Database.Database, "prepare">,
+  mode?: GraduationMode,
+): string {
+  if (!isCorrectionGraduationEnabled(mode) || !hasGraduationTable(db)) return "";
+  return `
+    AND NOT EXISTS (
+      SELECT 1 FROM owner_correction_graduations AS graduation
+      WHERE graduation.bundle_key = b.bundle_key AND graduation.revoked_at IS NULL
+    )
+  `;
 }
 
 function readEvidenceBundleKeys(db: Pick<Database.Database, "prepare">, bundleKey: string): string[] {
@@ -287,27 +353,45 @@ function readGraduationBundles(
   `).all(at, at) as GraduationBundleRow[];
 }
 
-function isJevSpecificTrigger(trigger: string): boolean {
+function isSpecificTrigger(trigger: string): boolean {
   const normalized = trigger.trim();
-  return Array.from(normalized).length >= 2 && !JEV_GENERIC_TRIGGERS.has(normalized.toLowerCase());
+  return Array.from(normalized).length >= 2 && !GENERIC_TRIGGERS.has(normalized.toLowerCase());
 }
 
-function validateBundleForProposal(bundle: GraduationBundleRow): void {
-  if (!/^(?:pr:v1|oc:v1|oc:v2):[0-9a-f]{64}$/iu.test(bundle.bundle_key)) {
-    throw new Error("correction graduation bundle key is invalid");
+function readTopicTriggers(topicKey: string): readonly string[] {
+  if (topicKey === EXPLICIT_TOPIC_KEY) return [];
+  if (!Object.hasOwn(TOPIC_TRIGGERS, topicKey)) throw new GraduationEntryError("unsupported_topic");
+  return TOPIC_TRIGGERS[topicKey];
+}
+
+function readConditionValues(source: GraduationSourceRow): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(source.conditions);
+  } catch {
+    throw new GraduationEntryError("invalid_conditions");
   }
-  if (!Object.hasOwn(TOPIC_TRIGGERS, bundle.topic_key)) {
-    throw new Error("correction graduation topic is unsupported");
+  if (source.topic_key === EXPLICIT_TOPIC_KEY) {
+    if (
+      parsed !== null && typeof parsed === "object" && "kind" in parsed && parsed.kind === EXPLICIT_TOPIC_KEY &&
+      "scene" in parsed && typeof parsed.scene === "string"
+    ) return [];
+    throw new GraduationEntryError("invalid_conditions");
   }
-  if (!isSafeProposalText(bundle.rule_text)) throw new Error("correction graduation rule text contains an unsafe value");
+  if (Array.isArray(parsed) && parsed.length === 0) return [];
+  const input = parseCorrectionRuleInput(source.conditions);
+  if (!input) throw new GraduationEntryError("invalid_conditions");
+  return Object.values(input.requiredValues);
 }
 
 function deriveEntry(
   db: Pick<Database.Database, "prepare">,
   bundle: GraduationBundleRow,
-  evidenceMetrics: BundleEvidenceMetrics,
+  at: string,
 ): CorrectionGraduationEntry {
-  validateBundleForProposal(bundle);
+  if (!/^(?:pr:v1|oc:v1|oc:v2):[0-9a-f]{64}$/iu.test(bundle.bundle_key)) throw new GraduationEntryError("other");
+  const topicTriggers = readTopicTriggers(bundle.topic_key);
+  if (!isSafeProposalText(bundle.rule_text)) throw new GraduationEntryError("unsafe_text");
   const sources = readEvidenceSources(db, bundle.bundle_key);
   const orderedSources = [
     ...sources.filter((source) => source.bundle_key === bundle.bundle_key),
@@ -316,12 +400,11 @@ function deriveEntry(
   const ruleTextTriggers = extractRuleTextTriggers(orderedSources.map((source) => source.rule_text));
   const fallbackTriggers: string[] = [];
   const conditionTriggers: string[] = [];
-  if (ruleTextTriggers.length === 0) fallbackTriggers.push(...TOPIC_TRIGGERS[bundle.topic_key]);
+  if (ruleTextTriggers.length === 0) fallbackTriggers.push(...topicTriggers);
   const excludePatterns: string[] = [];
   for (const source of orderedSources) {
     if (bundle.topic_key === "principle" && source.bundle_key !== bundle.bundle_key) {
-      const sourceTopicTriggers = TOPIC_TRIGGERS[source.topic_key];
-      if (sourceTopicTriggers === undefined) throw new Error("correction graduation source topic is unsupported");
+      const sourceTopicTriggers = readTopicTriggers(source.topic_key);
       if (ruleTextTriggers.length === 0) fallbackTriggers.push(...sourceTopicTriggers);
     }
     if (source.polarity === "negative") {
@@ -329,16 +412,7 @@ function deriveEntry(
         if (source.rule_text.includes(marker)) excludePatterns.push(marker);
       }
     }
-    const parsedConditions: unknown = JSON.parse(source.conditions);
-    let requiredValues: Record<string, string>;
-    if (Array.isArray(parsedConditions) && parsedConditions.length === 0) {
-      requiredValues = {};
-    } else {
-      const input = parseCorrectionRuleInput(source.conditions);
-      if (!input) throw new Error("correction graduation source conditions are invalid");
-      requiredValues = input.requiredValues;
-    }
-    for (const value of Object.values(requiredValues)) {
+    for (const value of readConditionValues(source)) {
       const normalized = value.normalize("NFKC").replace(/\s+/gu, " ").trim();
       if (isSafeProposalText(normalized) && Array.from(normalized).length <= 40) conditionTriggers.push(normalized);
     }
@@ -346,8 +420,9 @@ function deriveEntry(
   const proposalTriggers = (ruleTextTriggers.length > 0
     ? ruleTextTriggers.filter(isSafeProposalText)
     : uniqueSorted([...fallbackTriggers, ...conditionTriggers].filter(isSafeProposalText))
-  ).filter(isJevSpecificTrigger).slice(0, 8);
+  ).filter(isSpecificTrigger).slice(0, 8);
   const sortedExclusions = uniqueSorted(excludePatterns.filter(isSafeProposalText));
+  const evidenceMetrics = readBundleEvidenceMetrics(db, bundle.bundle_key, at);
   return {
     principle_key: bundle.bundle_key,
     rule_text: bundle.rule_text,
@@ -369,7 +444,7 @@ function deriveEntry(
 function revokeGraduationsWithNewEvidence(
   db: Pick<Database.Database, "prepare">,
   at: string,
-): void {
+): number {
   const rows = db.prepare(`
     SELECT graduation.bundle_key, graduation.graduated_at
     FROM owner_correction_graduations AS graduation
@@ -390,16 +465,39 @@ function revokeGraduationsWithNewEvidence(
       )
     ORDER BY graduation.bundle_key, graduation.graduated_at
   `).all(at, at) as RevokedGraduationRow[];
-  if (rows.length === 0) return;
+  return recordEvidenceRevocations(db, rows, at);
+}
 
+export function revokeCorrectionGraduationForEvidence(
+  db: Pick<Database.Database, "prepare">,
+  bundleKey: string,
+  at: string,
+): void {
+  if (!hasGraduationTable(db)) return;
+  const rows = db.prepare(`
+    SELECT bundle_key, graduated_at FROM owner_correction_graduations
+    WHERE bundle_key = ? AND revoked_at IS NULL
+  `).all(bundleKey) as RevokedGraduationRow[];
+  if (rows.length > 0) recordEvidenceRevocations(db, rows, canonicalTime(at));
+}
+
+function recordEvidenceRevocations(
+  db: Pick<Database.Database, "prepare">,
+  rows: readonly RevokedGraduationRow[],
+  at: string,
+): number {
+  if (rows.length === 0) return 0;
+  const update = db.prepare(`
+    UPDATE owner_correction_graduations
+    SET revoked_at = ?, revoke_reason = 'new_evidence'
+    WHERE bundle_key = ? AND graduated_at = ? AND revoked_at IS NULL
+  `);
+  let revoked = 0;
   const changedBundles = new Map<string, number>();
   for (const row of rows) {
-    const changed = db.prepare(`
-      UPDATE owner_correction_graduations
-      SET revoked_at = ?, revoke_reason = 'new_evidence'
-      WHERE bundle_key = ? AND graduated_at = ? AND revoked_at IS NULL
-    `).run(at, row.bundle_key, row.graduated_at).changes;
+    const changed = update.run(at, row.bundle_key, row.graduated_at).changes;
     if (changed === 1) {
+      revoked += changed;
       const previousCount = changedBundles.get(row.bundle_key);
       if (previousCount === undefined) changedBundles.set(row.bundle_key, 1);
       else changedBundles.set(row.bundle_key, previousCount + 1);
@@ -408,6 +506,7 @@ function revokeGraduationsWithNewEvidence(
   for (const [bundleKey, graduationCount] of changedBundles) {
     increaseStrengthAfterRevocation(db, bundleKey, at, graduationCount);
   }
+  return revoked;
 }
 
 function increaseStrengthAfterRevocation(
@@ -435,7 +534,7 @@ function increaseStrengthAfterRevocation(
     SELECT COALESCE(SUM(delta), 0) AS delta FROM owner_correction_strength_events
     WHERE bundle_key = ? AND at >= ?
   `).get(bundleKey, bundle.first_seen_at) as { delta: number };
-  const nextIntensity = Math.max(1, Math.min(5, baseIntensity + priorCorrections.delta + 1));
+  const nextIntensity = Math.max(bundle.intensity, Math.min(5, baseIntensity + priorCorrections.delta + 1));
   db.prepare(`
     INSERT INTO owner_correction_strength_events (
       bundle_key, at, from_intensity, to_intensity, delta, reason, basis
@@ -448,136 +547,116 @@ function increaseStrengthAfterRevocation(
   db.prepare("UPDATE owner_correction_bundles SET intensity = ? WHERE bundle_key = ?")
     .run(nextIntensity, bundleKey);
   if (bundle.memory_id !== null) {
-    db.prepare("UPDATE memories SET intensity = ? WHERE id = ?").run(nextIntensity, bundle.memory_id);
+    db.prepare("UPDATE memories SET intensity = ? WHERE id = ? AND (intensity IS NULL OR intensity < ?)")
+      .run(nextIntensity, bundle.memory_id, nextIntensity);
   }
 }
 
 function readGraduationHistory(
   db: Pick<Database.Database, "prepare">,
-  at: string,
 ): GraduationHistoryRow[] {
   return db.prepare(`
-    SELECT bundle_key, graduated_at, revoked_at FROM owner_correction_graduations
-    WHERE julianday(graduated_at) <= julianday(?)
+    SELECT bundle_key, graduated_at, revoked_at, revoke_reason FROM owner_correction_graduations
     ORDER BY bundle_key, graduated_at
-  `).all(at) as GraduationHistoryRow[];
+  `).all() as GraduationHistoryRow[];
 }
 
 function buildProposal(
   db: Pick<Database.Database, "prepare">,
   input: CorrectionGraduationProposalOptions,
-  writeProposal: CorrectionGraduationProposalWriter | undefined,
-  mode: GraduationMode,
+  history: readonly GraduationHistoryRow[],
+  skipped: GraduationSkipCounts,
 ): CorrectionGraduationProposal {
-  const at = canonicalTime(input.at);
-  validateSourceHead(input.sourceHead);
-  if (mode === "on") revokeGraduationsWithNewEvidence(db, at);
-  const history = readGraduationHistory(db, at);
   const activeKeys = new Set(history.filter((row) => row.revoked_at === null).map((row) => row.bundle_key));
-  const previouslyGraduatedKeys = new Set(history.map((row) => row.bundle_key));
+  const blockedKeys = readRegraduationBlockedKeys(history);
   const entries: CorrectionGraduationEntry[] = [];
-  for (const bundle of readGraduationBundles(db, at)) {
+  for (const bundle of readGraduationBundles(db, input.at)) {
     if (bundle.confirmed_at === null) continue;
-    if (bundle.bundle_key.startsWith(PRINCIPLE_PREFIX)
-      && !hasCorrectionComplianceCheckerForPrinciple(db as Database.Database, bundle.bundle_key)) continue;
-    const isActive = activeKeys.has(bundle.bundle_key);
-    if (!isActive && previouslyGraduatedKeys.has(bundle.bundle_key)) continue;
-    entries.push(deriveEntry(db, bundle, readBundleEvidenceMetrics(db, bundle.bundle_key, at)));
+    if (!activeKeys.has(bundle.bundle_key) && blockedKeys.has(bundle.bundle_key)) continue;
+    try {
+      if (bundle.bundle_key.startsWith(PRINCIPLE_PREFIX)
+        && !hasCorrectionComplianceCheckerForPrinciple(db as Database.Database, bundle.bundle_key)) continue;
+      entries.push(deriveEntry(db, bundle, input.at));
+    } catch (error) {
+      if (error instanceof GraduationEntryError) skipped[error.reason] += 1;
+      else skipped.other += 1;
+    }
   }
   entries.sort((left, right) => compareText(left.principle_key, right.principle_key));
-  const proposal: CorrectionGraduationProposal = {
+  return {
     schema: 1,
-    generated_at: at,
+    generated_at: input.at,
     source_head: input.sourceHead.toLowerCase(),
     principles: entries,
   };
-  if (writeProposal !== undefined) writeProposal(proposal);
-  return proposal;
+}
+
+function reconcileSceneGraduations(
+  db: Pick<Database.Database, "prepare">,
+  proposal: CorrectionGraduationProposal,
+  history: readonly GraduationHistoryRow[],
+  scenes: readonly Scene[],
+): { newlyGraduated: number; revoked: number } {
+  const coveredKeys = new Set<string>();
+  for (const scene of scenes) {
+    if (!scene.enabled || scene.covers === undefined) continue;
+    for (const bundleKey of scene.covers) coveredKeys.add(bundleKey);
+  }
+  const linkedKeys = new Set(proposal.principles
+    .filter((entry) => coveredKeys.has(entry.principle_key))
+    .map((entry) => entry.principle_key));
+  const activeKeys = new Set(history.filter((row) => row.revoked_at === null).map((row) => row.bundle_key));
+  const blockedKeys = readRegraduationBlockedKeys(history);
+  const at = proposal.generated_at;
+  const unlink = db.prepare(`
+    UPDATE owner_correction_graduations
+    SET revoked_at = ?, revoke_reason = 'scene_unlinked'
+    WHERE bundle_key = ? AND graduated_at = ? AND revoked_at IS NULL
+  `);
+  let revoked = 0;
+  for (const row of history) {
+    if (row.revoked_at !== null || linkedKeys.has(row.bundle_key)) continue;
+    revoked += unlink.run(at, row.bundle_key, row.graduated_at).changes;
+  }
+
+  const newKeys = [...linkedKeys].filter((bundleKey) => !activeKeys.has(bundleKey) && !blockedKeys.has(bundleKey));
+  if (newKeys.length === 0) return { newlyGraduated: 0, revoked };
+  const proposalHash = createHash("sha256").update(JSON.stringify(proposal), "utf8").digest("hex");
+  const insert = db.prepare(`
+    INSERT INTO owner_correction_graduations (bundle_key, graduated_at, proposal_hash)
+    VALUES (?, ?, ?)
+  `);
+  for (const bundleKey of newKeys) insert.run(bundleKey, at, proposalHash);
+  return { newlyGraduated: newKeys.length, revoked };
 }
 
 export function createCorrectionGraduationProposal(
   storage: Pick<SQLiteStorage, "runCorrectionTransaction">,
   input: CorrectionGraduationProposalOptions,
   writeProposal?: CorrectionGraduationProposalWriter,
-): CorrectionGraduationProposal | null {
+): CorrectionGraduationResult | null {
   const mode = resolveGraduationMode(process.env.WASURENAGUSA_GRADUATION);
   if (mode === "off") return null;
   const at = canonicalTime(input.at);
+  validateSourceHead(input.sourceHead);
   return storage.runCorrectionTransaction(({ db }) => {
-    if (getSchemaVersion(db as unknown as Database.Database) < CORRECTION_PRINCIPLES_SCHEMA_VERSION) return null;
-    assertGraduationTables(db as unknown as Database.Database);
-    return buildProposal(db as unknown as Database.Database, { ...input, at }, writeProposal, mode);
-  });
-}
-
-export function readCorrectionGraduationKnowledgeKeys(knowledgePath: string): ReadonlySet<string> {
-  const parsed: unknown = JSON.parse(readFileSync(knowledgePath, "utf8"));
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("correction graduation Jev knowledge file must be an object");
-  }
-  const knowledge = parsed as Record<string, unknown>;
-  if (knowledge.version !== 1 || !Array.isArray(knowledge.cards)) {
-    throw new Error("correction graduation Jev knowledge file is invalid");
-  }
-  const principleKeys = new Set<string>();
-  for (const card of knowledge.cards) {
-    if (card === null || typeof card !== "object" || Array.isArray(card)) {
-      throw new Error("correction graduation Jev knowledge card is invalid");
+    if (getSchemaVersion(db as Database.Database) < CORRECTION_PRINCIPLES_SCHEMA_VERSION) return null;
+    assertGraduationTables(db);
+    const counts = emptyCorrectionGraduationCounts();
+    if (mode === "on") counts.revoked = revokeGraduationsWithNewEvidence(db, at);
+    const history = readGraduationHistory(db);
+    const proposal = buildProposal(db, { ...input, at }, history, counts.skipped);
+    if (writeProposal !== undefined) writeProposal(proposal);
+    if (mode === "on") {
+      const { scenes = [] } = input;
+      const linked = reconcileSceneGraduations(db, proposal, history, scenes);
+      counts.newlyGraduated = linked.newlyGraduated;
+      counts.revoked += linked.revoked;
     }
-    const evidenceIds = (card as Record<string, unknown>).evidence_ids;
-    if (evidenceIds === undefined) continue;
-    if (!Array.isArray(evidenceIds) || evidenceIds.some((evidenceId) => typeof evidenceId !== "string")) {
-      throw new Error("correction graduation Jev knowledge evidence IDs are invalid");
-    }
-    for (const evidenceId of evidenceIds) principleKeys.add(evidenceId);
-  }
-  return principleKeys;
-}
-
-export function recordSuccessfulCorrectionGraduationImport(
-  storage: Pick<SQLiteStorage, "runCorrectionTransaction">,
-  proposal: CorrectionGraduationProposal,
-  knowledgePath: string,
-  value: string = new Date().toISOString(),
-): void {
-  if (resolveGraduationMode(process.env.WASURENAGUSA_GRADUATION) !== "on") return;
-  const at = canonicalTime(value);
-  const knowledgeKeys = readCorrectionGraduationKnowledgeKeys(knowledgePath);
-  const proposalKeys = new Set(proposal.principles
-    .filter((entry) => entry.delivery === "scene" && knowledgeKeys.has(entry.principle_key))
-    .map((entry) => entry.principle_key));
-  const proposalHash = createHash("sha256").update(JSON.stringify(proposal), "utf8").digest("hex");
-  storage.runCorrectionTransaction(({ db }) => {
-    if (getSchemaVersion(db as unknown as Database.Database) < CORRECTION_PRINCIPLES_SCHEMA_VERSION) return;
-    assertGraduationTables(db as unknown as Database.Database);
-    revokeGraduationsWithNewEvidence(db as unknown as Database.Database, at);
-    const eligibleKeys = new Set(readGraduationBundles(db as unknown as Database.Database, at)
-      .filter((bundle) => !bundle.bundle_key.startsWith(PRINCIPLE_PREFIX)
-        || hasCorrectionComplianceCheckerForPrinciple(db as Database.Database, bundle.bundle_key))
-      .map((bundle) => bundle.bundle_key));
-    const reflectedKeys = new Set([...proposalKeys].filter((bundleKey) => eligibleKeys.has(bundleKey)));
-    const activeRows = db.prepare(`
-      SELECT bundle_key, graduated_at FROM owner_correction_graduations
-      WHERE revoked_at IS NULL AND julianday(graduated_at) <= julianday(?)
-      ORDER BY bundle_key, graduated_at
-    `).all(at) as RevokedGraduationRow[];
-    for (const row of activeRows) {
-      if (reflectedKeys.has(row.bundle_key)) continue;
-      db.prepare(`
-        UPDATE owner_correction_graduations
-        SET revoked_at = ?, revoke_reason = 'jev_import_replaced'
-        WHERE bundle_key = ? AND graduated_at = ? AND revoked_at IS NULL
-      `).run(at, row.bundle_key, row.graduated_at);
-    }
-    const history = readGraduationHistory(db as unknown as Database.Database, at);
-    const activeKeys = new Set(history.filter((row) => row.revoked_at === null).map((row) => row.bundle_key));
-    const previouslyGraduatedKeys = new Set(history.map((row) => row.bundle_key));
-    for (const bundleKey of reflectedKeys) {
-      if (activeKeys.has(bundleKey) || previouslyGraduatedKeys.has(bundleKey)) continue;
-      db.prepare(`
-        INSERT INTO owner_correction_graduations (bundle_key, graduated_at, proposal_hash, revoked_at, revoke_reason)
-        VALUES (?, ?, ?, NULL, NULL)
-      `).run(bundleKey, at, proposalHash);
-    }
+    const active = db.prepare("SELECT COUNT(*) AS count FROM owner_correction_graduations WHERE revoked_at IS NULL")
+      .get() as { count: number };
+    counts.graduatedCount = active.count;
+    counts.candidateCount = proposal.principles.length;
+    return { proposal, ...counts };
   });
 }
