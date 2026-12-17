@@ -46,6 +46,17 @@ function requireKey(key: string | undefined, envName: string): string {
   return key;
 }
 
+class LLMApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+/** Anthropic のクレジット切れ（400 で本文に credit balance）。429・タイムアウト・ほかの 400 は当たらない。 */
+function isAnthropicCreditExhausted(error: unknown): boolean {
+  return error instanceof LLMApiError && error.status === 400 && /credit balance/i.test(error.message);
+}
+
 async function postJson(url: string, headers: Record<string, string>, body: unknown): Promise<unknown> {
   const response = await fetchImpl(url, {
     method: "POST",
@@ -54,7 +65,7 @@ async function postJson(url: string, headers: Record<string, string>, body: unkn
   });
   if (!response.ok) {
     const detail = await response.text().catch(() => "");
-    throw new Error(`LLM API request failed: ${response.status} ${response.statusText} ${detail.slice(0, 500)}`);
+    throw new LLMApiError(response.status, `LLM API request failed: ${response.status} ${response.statusText} ${detail.slice(0, 500)}`);
   }
   return response.json();
 }
@@ -123,7 +134,23 @@ export function createGenerateTextFn(): GenerateTextFn {
   }
   if (provider === "anthropic") {
     const model = modelName ?? DEFAULT_MODELS.anthropic;
-    return (prompt: string) => generateWithAnthropic(model, prompt);
+    if (!config.openaiApiKey) return (prompt: string) => generateWithAnthropic(model, prompt);
+    // Anthropic のクレジットが切れたら、OpenAI のキーがあるときだけ OpenAI で続ける。
+    // 一度切り替えたら、この関数の中では Anthropic に戻さない（毎回 400 を待たない）。
+    const fallbackModel = config.llmFallbackModel ?? DEFAULT_MODELS.openai;
+    let switched = false;
+    return async (prompt: string) => {
+      if (!switched) {
+        try {
+          return await generateWithAnthropic(model, prompt);
+        } catch (error) {
+          if (!isAnthropicCreditExhausted(error)) throw error;
+          switched = true;
+          process.stderr.write(`[llm] Anthropic credit exhausted; switching to OpenAI (${fallbackModel})\n`);
+        }
+      }
+      return generateWithOpenAI(fallbackModel, prompt);
+    };
   }
   const model = modelName ?? DEFAULT_MODELS.gemini;
   return (prompt: string) => generateWithGemini(model, prompt);

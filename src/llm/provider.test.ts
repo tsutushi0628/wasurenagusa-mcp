@@ -4,6 +4,7 @@ const { mockConfig } = vi.hoisted(() => ({
   mockConfig: {
     llmProvider: "gemini" as "gemini" | "openai" | "anthropic",
     llmModel: undefined as string | undefined,
+    llmFallbackModel: undefined as string | undefined,
     geminiApiKey: "",
     openaiApiKey: "",
     anthropicApiKey: "",
@@ -40,6 +41,7 @@ describe("llm/provider（各社 REST API の直接呼び出し）", () => {
   beforeEach(() => {
     mockConfig.llmProvider = "gemini";
     mockConfig.llmModel = undefined;
+    mockConfig.llmFallbackModel = undefined;
     mockConfig.geminiApiKey = "";
     mockConfig.openaiApiKey = "";
     mockConfig.anthropicApiKey = "";
@@ -117,6 +119,82 @@ describe("llm/provider（各社 REST API の直接呼び出し）", () => {
     setFetchForTesting(fakeFetch({ error: "bad" }, 500).fn);
 
     await expect(createGenerateTextFn()("x")).rejects.toThrow("LLM API request failed: 500");
+  });
+
+  describe("Anthropic のクレジット切れで OpenAI に切り替える", () => {
+    const creditError = { type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low to access the Anthropic API." } };
+
+    function routedFetch(anthropic: { body: unknown; status: number }): { urls: string[]; bodies: unknown[]; fn: typeof fetch } {
+      const urls: string[] = [];
+      const bodies: unknown[] = [];
+      const fn = (async (url: string | URL | Request, init?: RequestInit) => {
+        urls.push(String(url));
+        bodies.push(JSON.parse(String(init?.body)));
+        if (String(url).includes("anthropic.com")) return new Response(JSON.stringify(anthropic.body), { status: anthropic.status });
+        return new Response(JSON.stringify({ choices: [{ message: { content: "openai の答え" } }] }), { status: 200 });
+      }) as typeof fetch;
+      return { urls, bodies, fn };
+    }
+
+    beforeEach(() => {
+      mockConfig.llmProvider = "anthropic";
+      mockConfig.anthropicApiKey = "a-key";
+      vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("400 の credit balance で OpenAI に切り替え、2回目からは Anthropic を呼ばない", async () => {
+      mockConfig.openaiApiKey = "o-key";
+      mockConfig.llmFallbackModel = "fallback-model";
+      const { urls, bodies, fn } = routedFetch({ body: creditError, status: 400 });
+      setFetchForTesting(fn);
+      const generate = createGenerateTextFn();
+
+      expect(await generate("1回目")).toBe("openai の答え");
+      expect(await generate("2回目")).toBe("openai の答え");
+
+      expect(urls).toEqual([
+        "https://api.anthropic.com/v1/messages",
+        "https://api.openai.com/v1/chat/completions",
+        "https://api.openai.com/v1/chat/completions",
+      ]);
+      expect(bodies[1]).toEqual({ model: "fallback-model", messages: [{ role: "user", content: "1回目" }] });
+      expect(process.stderr.write).toHaveBeenCalledTimes(1);
+    });
+
+    it("切り替え先のモデルを指定しなければ OpenAI の既定モデルを使う", async () => {
+      mockConfig.openaiApiKey = "o-key";
+      const { bodies, fn } = routedFetch({ body: creditError, status: 400 });
+      setFetchForTesting(fn);
+
+      await createGenerateTextFn()("x");
+
+      expect((bodies[1] as { model: string }).model).toBe(DEFAULT_MODELS.openai);
+    });
+
+    it.each([
+      ["429", 429, { error: { message: "rate limited" } }],
+      ["credit balance を含まない 400", 400, { error: { message: "max_tokens is too large" } }],
+      ["credit balance を含む 500", 500, creditError],
+    ])("%s では切り替えず、そのまま失敗する", async (_name, status, body) => {
+      mockConfig.openaiApiKey = "o-key";
+      const { urls, fn } = routedFetch({ body, status });
+      setFetchForTesting(fn);
+
+      await expect(createGenerateTextFn()("x")).rejects.toThrow(`LLM API request failed: ${status}`);
+      expect(urls).toEqual(["https://api.anthropic.com/v1/messages"]);
+    });
+
+    it("OpenAI のキーが無ければ切り替えず、クレジット切れのエラーをそのまま返す", async () => {
+      const { urls, fn } = routedFetch({ body: creditError, status: 400 });
+      setFetchForTesting(fn);
+
+      await expect(createGenerateTextFn()("x")).rejects.toThrow("credit balance");
+      expect(urls).toEqual(["https://api.anthropic.com/v1/messages"]);
+    });
   });
 
   it("埋め込み: gemini-embedding-001 の embedContent に taskType つきで送り、values を返す", async () => {

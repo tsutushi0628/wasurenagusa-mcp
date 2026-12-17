@@ -86,6 +86,7 @@ export const config = {
   // LLMプロバイダ設定（gemini | openai | anthropic）
   llmProvider: (process.env.LLM_PROVIDER || "gemini") as "gemini" | "openai" | "anthropic",
   llmModel: process.env.LLM_MODEL || undefined,
+  llmFallbackModel: process.env.LLM_FALLBACK_MODEL || undefined,
 
   // 各プロバイダのAPIキー
   geminiApiKey: process.env.GEMINI_API_KEY || "",

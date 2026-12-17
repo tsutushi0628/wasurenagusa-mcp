@@ -504,6 +504,7 @@ GEMINI_API_KEY=your-key-here
 | `ANTHROPIC_API_KEY` | 任意 | Anthropic API キー（LLM統合・分析用） |
 | `LLM_PROVIDER` | 任意 | `gemini`（デフォルト）, `openai`, `anthropic` |
 | `LLM_MODEL` | 任意 | プロバイダのデフォルトモデルを上書き |
+| `LLM_FALLBACK_MODEL` | 任意 | `LLM_PROVIDER=anthropic` で、Anthropic がクレジット切れ（400 の credit balance）を返したときに、続きを任せる OpenAI のモデル。切り替えるのは `OPENAI_API_KEY` も設定してあるときだけ（デフォルト: OpenAI のデフォルトモデル） |
 | `MEMORY_DIR` | 任意 | メモリ保存先ディレクトリ（デフォルト: `.wasurenagusa`） |
 | `MAX_ENTRIES_PER_CATEGORY` | 任意 | カテゴリ別エントリ上限（デフォルト: `100`） |
 | `LOG_RETENTION_DAYS` | 任意 | ログ保持日数（デフォルト: `30`） |

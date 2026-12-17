@@ -175,6 +175,7 @@ GEMINI_API_KEY=your-key-here
 | `ANTHROPIC_API_KEY` | One of three | Anthropic API key |
 | `LLM_PROVIDER` | No | `gemini` (default), `openai`, or `anthropic` |
 | `LLM_MODEL` | No | Override the default model for your provider |
+| `LLM_FALLBACK_MODEL` | No | OpenAI model to continue with when `LLM_PROVIDER=anthropic` and Anthropic answers 400 "credit balance is too low". The switch happens only when `OPENAI_API_KEY` is also set (default: the OpenAI default model) |
 | `MEMORY_DIR` | No | Memory directory (default: `.wasurenagusa`) |
 | `MAX_ENTRIES_PER_CATEGORY` | No | Entry limit per category before auto-archiving (default: `100`) |
 | `LOG_RETENTION_DAYS` | No | Log retention period in days (default: `30`) |
