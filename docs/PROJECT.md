@@ -1,8 +1,8 @@
 ---
 schema_version: 1
-verified_at: 2026-11-18T05:14:56Z
-verified_head: dff47ee
-source_worklog: worklog-20261118-wasurenagusa-llm-credit.md
+verified_at: 2026-12-17T11:15:33Z
+verified_head: 39593f2
+source_worklog: worklog-20261217-scene-notes-unify.md
 ---
 # wasurenagusa-mcp
 
@@ -24,10 +24,10 @@ source_worklog: worklog-20261118-wasurenagusa-llm-credit.md
 - `.wasurenagusa/`: ランタイムデータ（記憶DB、設定、バックアップ、ログ）
 
 ## 4. 現在地
-- 焦点: 訂正ループ（Wasurenagusa）。オーナー指摘の置き場を memory.db に統一し、明示記録ツール・規則 CLI を追加、注入文から ID を排除（65b32bb）。依存の脆弱性対応で OpenTelemetry を外し、Genkit をやめて各社 API を直接呼ぶ（3c965f7）。Anthropic 既定モデルは最新 Haiku 5.5。LLM呼出しのキーを会社クレジットに差し替え、記録の整理がクレジット切れエラー0件で完走
+- 焦点: 訂正ループ（Wasurenagusa）。場面の注意を Wasurenagusa の1本にし、hook 側の注意書きを止めた。夜2時に指摘の採点を足し、卒業ジョブを落ちないように直した（指摘が場面に紐づくまで卒業は0件）。
 - 次の一手: `cd ~/projects/wasurenagusa-mcp && npm publish --otp <6桁>`（0.23.0）。ブロック原因＝npm の2段階認証が無効（共有欄の記載）
-- 残作業: 未コミットの docs/PROJECT.md の確認（オーナー y/n）／翌晩の卒業処理の結果確認／次ラウンド（設計書 docs/spec-learning-round3.md）
-- オーナー未回答: 忘却の自動アーカイブ安全網の対処方針（2026-07-19 から未回答）
+- 残作業: 指摘を場面にまとめて covers を埋める／firebase-kit の advise.py とテスト3本のコミット（別作業と混在）／未コミットの docs/PROJECT.md の確認（オーナー y/n）／翌晩の卒業処理の結果確認／次ラウンド（設計書 docs/spec-learning-round3.md）
+- オーナー未回答: 忘却の自動アーカイブ安全網の対処方針（2026-07-19 から未回答）／指摘を場面にまとめて covers を埋める作業をやるか
 ## 5. 制約と注意事項
 - 本番DBの書き換え（忘却バックフィルの遡及処理等）はオーナー承認必須。
 - 依存関係管理はpnpm専用。`preinstall`でnpm/yarn installを拒否する（`cfea62d`でpnpm共有ストアへ移行）。
@@ -36,6 +36,6 @@ source_worklog: worklog-20261118-wasurenagusa-llm-credit.md
 - `src/cli/spec-update.ts`のunhandled rejectionで`npm test`がexit 1になる（実テスト失敗ではない）。
 
 ## 6. 根拠となる最近の記録
+- [worklog-20261217-scene-notes-unify](../../s.t.findings/wasurenagusa-mcp/202612/worklog-20261217-scene-notes-unify.md)
 - [worklog-20261118-wasurenagusa-llm-credit](../../s.t.findings/wasurenagusa-mcp/202611/worklog-20261118-wasurenagusa-llm-credit.md)
 - [worklog-20261026-rulings-unify](../../s.t.findings/wasurenagusa-mcp/202610/worklog-20261026-rulings-unify.md)
-- [worklog-20261018-vuln-fix](../../s.t.findings/wasurenagusa-mcp/202610/worklog-20261018-vuln-fix.md)
