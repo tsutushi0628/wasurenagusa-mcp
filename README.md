@@ -313,7 +313,7 @@ Launch Claude Code. That's it.
 | `wasurenagusa-rules scene-list` | List the loaded scenes | Manual |
 | `wasurenagusa-rules scene-score [--json]` | Run the texts in the answer table (`scenes-regression.json`) against the current scenes and print how many were correct, missed, or extra | Manual (after editing scenes) |
 | `wasurenagusa-rules scene-report [--json]` | Print, per week and per scene, how often its notes were shown and how often a correction was recorded | Manual |
-| `wasurenagusa-scene-feedback [--days <count>] [--dry-run]` | Sort the corrections recorded on the previous day by whether a scene's notes had been shown (default: 1 day) | Daily at 06:30 (scheduler) |
+| `wasurenagusa-scene-feedback [--days <count>] [--dry-run]` | Sort the corrections recorded on the previous day by whether a scene's notes had been shown (default: 1 day) | Daily (last step of the nightly job) |
 
 ---
 
@@ -646,7 +646,7 @@ The answer table holds the text of user messages. Keep the memory directory out 
 After editing scenes, run `wasurenagusa-rules scene-score` and check that the missed and extra counts have not gone up.
 The "shown" count in `wasurenagusa-rules scene-report` counts only notes shown on user messages.
 
-To run it every day, run `wasurenagusa-scheduler install`. It registers the 06:30 job together with the other nightly jobs.
+The nightly job (the consolidation registered by `wasurenagusa-scheduler install`) runs this as its last step when the judge is `jev`. Nothing extra needs to be registered.
 
 Each run is logged as one line in `logs/scene-judge-YYYY-MM-DD.jsonl` under the memory directory. Each line holds:
 

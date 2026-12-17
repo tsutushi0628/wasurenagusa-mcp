@@ -446,7 +446,7 @@ selectedSceneIds	["db-migration"]
 場面を書き直したら `wasurenagusa-rules scene-score` を流し、書き直す前より逃した数と余分に出た数が増えていないことを確かめる。
 `wasurenagusa-rules scene-report` の「出した回数」は、人の発言に出した分だけを数える。
 
-毎日流すには `wasurenagusa-scheduler install` を実行する。ほかの夜のジョブと一緒に、06:30 のジョブが登録される。
+夜のジョブ（`wasurenagusa-scheduler install` で登録する毎晩の統合）が、判定役が `jev` のとき、最後にこの採点を流す。登録を足す必要は無い。
 
 1回ごとの記録は、保存先の `logs/scene-judge-YYYY-MM-DD.jsonl` に1行ずつ残る。1行に入るのは次のもの。
 
@@ -668,7 +668,7 @@ Claude Code を起動する。初回は `.wasurenagusa/` ディレクトリが�
 | `wasurenagusa-rules scene-list` | 読み込まれた場面の一覧 | 手動 |
 | `wasurenagusa-rules scene-score [--json]` | 正解表（`scenes-regression.json`）の文を今の場面に流し、正しく出た数・逃した数・余分に出た数を出す | 手動（場面を書き直したあと） |
 | `wasurenagusa-rules scene-report [--json]` | 週ごと・場面ごとに、注意を出した回数と、指摘を受けた回数を出す | 手動 |
-| `wasurenagusa-scene-feedback [--days <日数>] [--dry-run]` | 前の日に記録された指摘を、場面の注意が出ていたかどうかで分ける（デフォルト: 1日ぶん） | 毎日 06:30（スケジューラ） |
+| `wasurenagusa-scene-feedback [--days <日数>] [--dry-run]` | 前の日に記録された指摘を、場面の注意が出ていたかどうかで分ける（デフォルト: 1日ぶん） | 毎日（夜のジョブの最後） |
 
 ---
 

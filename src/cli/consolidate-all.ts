@@ -22,7 +22,9 @@ import type { CapSweepCandidate } from "../consolidator/cap-sweep.js";
 import { computeForgettingSweep, applyForgettingSweep } from "../consolidator/forgetting-sweep.js";
 import type { ForgettingSweepCandidate, ForgettingApplyResult } from "../consolidator/forgetting-sweep.js";
 import { runDreamGenerationForProject } from "./dream-worker.js";
-import { config, getMemoryPath } from "../config.js";
+import { config, getCliMemoryDirectory, getMemoryPath } from "../config.js";
+import { runSceneFeedback } from "../scenes/feedback.js";
+import { findProjectRoot } from "../utils/projectRoot.js";
 import { isMainModule } from "../utils/cli-entry.js";
 import { increment } from "../observability/counters.js";
 import { generateJstTimestamp } from "../utils/operation-logger.js";
@@ -264,7 +266,31 @@ export function applyForgettingForProject(projectPath: string): ForgettingApplyR
   }
 }
 
+/**
+ * 前の日の指摘を「場面の注意が出ていたか」で分ける（wasurenagusa-scene-feedback と同じ処理）。
+ * 判定役が jev のときだけ流す。失敗しても夜のジョブ全体は落とさない。
+ */
+async function runNightlySceneFeedback(): Promise<void> {
+  if (process.env.WASURENAGUSA_SCENE_JUDGE !== "jev") return;
+  try {
+    const memoryPath = getCliMemoryDirectory(findProjectRoot(process.cwd()));
+    const { period, sessionsSeen, unreadableSessions, counts, regressionCasesAdded } =
+      await runSceneFeedback(memoryPath, 1, false, new Date());
+    log(`[consolidate-all] scene feedback: ${JSON.stringify({ period, sessionsSeen, unreadableSessions, counts, regressionCasesAdded })}`);
+  } catch {
+    log("[consolidate-all] scene feedback failed");
+  }
+}
+
 async function main(): Promise<void> {
+  try {
+    await consolidateActiveProjects();
+  } finally {
+    await runNightlySceneFeedback();
+  }
+}
+
+async function consolidateActiveProjects(): Promise<void> {
   // 統合はdry-run化されておりLLM呼び出しは行わない（consolidateProjectのJSDoc参照）ため、
   // APIキーの有無に関わらず処理を実行する。夢生成（F3）はAPIキー無し環境ではプロバイダ側で
   // fail-openする（consolidateProject内のcatchで捕捉・ログのみ）。
