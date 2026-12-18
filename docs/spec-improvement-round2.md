@@ -184,7 +184,7 @@ R13 はなしがながい|話が長|結論から|けつろんからいえ
 
 #### Done（合格基準逐条）
 
-1. 会話記録ディレクトリ配下の main session `*.jsonl`（サブディレクトリは除外）を `.wasurenagusa/transcripts-archive/<起動ディレクトリ名>/` へ、新規・更新分だけコピー（mtime と size 比較）。削除なし。
+1. 会話記録ディレクトリ配下の main session `*.jsonl`（サブディレクトリは除外）を `.wasurenagusa/transcripts-archive/<起動ディレクトリ名>/` へ、新規・更新分だけコピー（mtime と size 比較）。7日より古い控えは毎回消す（2026-12-19 オーナー指示）。
 2. launchd で1日1回。失敗は `logs/operation-*.jsonl` へ1行。
 3. `make-manifest.mjs` は archive を入力に 2026-09-23〜10-05 の manifest 作成に対応。期間は `--from/--to`。
 4. archive の README に取得元・期間・用途・転記禁止を記載済み（本書の退避で作成済み、内容維持）。

@@ -12,6 +12,9 @@ import {
   writeAllArchiveSummary,
 } from "./archive-transcripts.mjs";
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+const RECENT_BASE_MS = Math.floor(Date.now() / 1000) * 1000 - 2 * DAY_MS;
+
 const scratchRoot = join(process.cwd(), ".tmp", "codex-T11");
 const scratchDirectories: string[] = [];
 
@@ -133,7 +136,7 @@ describe("会話記録アーカイブ", () => {
     writeFileSync(changedSourcePath, "original transcript\n");
     writeFileSync(sameLaunchSourcePath, "same launch transcript\n");
     writeFileSync(nextLaunchSourcePath, "next launch transcript\n");
-    const changedMtime = new Date("2026-10-01T00:00:00.000Z");
+    const changedMtime = new Date(RECENT_BASE_MS);
     utimesSync(changedSourcePath, changedMtime, changedMtime);
 
     const result = await archiveTranscripts({
@@ -145,7 +148,7 @@ describe("会話記録アーカイブ", () => {
         await copyFilePromise(sourcePath, destinationPath);
         if (sourcePath === changedSourcePath) {
           writeFileSync(changedSourcePath, "changed while archive copy was in progress\n");
-          const nextMtime = new Date("2026-10-02T00:00:00.000Z");
+          const nextMtime = new Date(RECENT_BASE_MS + DAY_MS);
           utimesSync(changedSourcePath, nextMtime, nextMtime);
         }
       },
@@ -189,7 +192,7 @@ describe("会話記録アーカイブ", () => {
     const original = JSON.stringify({ type: "user", message: { content: "合成テスト文" } }) + "\n";
     writeFileSync(sourcePath, original);
     writeFileSync(join(nestedDirectory, "nested.jsonl"), original);
-    const sourceMtime = new Date("2026-10-01T00:00:00.000Z");
+    const sourceMtime = new Date(RECENT_BASE_MS);
     utimesSync(sourcePath, sourceMtime, sourceMtime);
     const destinationDirectory = join(projectDirectory, ".wasurenagusa", "transcripts-archive", "firebase-kit");
 
@@ -215,7 +218,7 @@ describe("会話記録アーカイブ", () => {
     mkdirSync(sourceDirectory, { recursive: true });
     const sourcePath = join(sourceDirectory, "fractional-time.jsonl");
     writeFileSync(sourcePath, "synthetic timestamp fixture\n");
-    const timestampSeconds = Date.parse("2026-10-01T00:00:00.000Z") / 1000 + 0.123456;
+    const timestampSeconds = RECENT_BASE_MS / 1000 + 0.123456;
     utimesSync(sourcePath, timestampSeconds, timestampSeconds);
     const sourceMtime = statSync(sourcePath).mtimeMs;
 
@@ -357,12 +360,12 @@ describe("会話記録アーカイブ", () => {
     const sourceDirectory = join(projectDirectory, "source");
     mkdirSync(sourceDirectory, { recursive: true });
     const sourcePath = join(sourceDirectory, "session.jsonl");
-    const firstMtime = new Date("2026-10-01T00:00:00.000Z");
+    const firstMtime = new Date(RECENT_BASE_MS);
     writeFileSync(sourcePath, "original text\n");
     utimesSync(sourcePath, firstMtime, firstMtime);
     await archiveTranscripts({ projectDirectory, sourceDirectory });
 
-    const secondMtime = new Date("2026-10-02T00:00:00.000Z");
+    const secondMtime = new Date(RECENT_BASE_MS + DAY_MS);
     writeFileSync(sourcePath, "updated! text\n");
     utimesSync(sourcePath, secondMtime, secondMtime);
     const mtimeUpdate = await archiveTranscripts({ projectDirectory, sourceDirectory });
@@ -406,5 +409,23 @@ describe("会話記録アーカイブ", () => {
     const lines = readFileSync(join(logsDirectory, logFiles[0]), "utf8").trim().split("\n");
     expect(lines).toHaveLength(1);
     expect(JSON.parse(lines[0])).toMatchObject({ operation_type: "archive_transcripts", status: "failed" });
+  });
+
+  it("7日より古い控えを消し、7日以内の控えは残す", async () => {
+    const projectDirectory = createScratchDirectory();
+    const sourceDirectory = join(projectDirectory, "source");
+    mkdirSync(sourceDirectory, { recursive: true });
+    const destinationDirectory = join(projectDirectory, ".wasurenagusa", "transcripts-archive", basename(projectDirectory));
+    mkdirSync(destinationDirectory, { recursive: true });
+    const oldPath = join(destinationDirectory, "old.jsonl");
+    writeFileSync(oldPath, "old\n");
+    const oldMtime = new Date(Date.now() - 8 * DAY_MS);
+    utimesSync(oldPath, oldMtime, oldMtime);
+    const sourcePath = join(sourceDirectory, "recent.jsonl");
+    writeFileSync(sourcePath, "recent\n");
+
+    await archiveTranscripts({ projectDirectory, sourceDirectory });
+
+    expect(readdirSync(destinationDirectory)).toEqual(["recent.jsonl"]);
   });
 });

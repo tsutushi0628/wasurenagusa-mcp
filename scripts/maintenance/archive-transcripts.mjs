@@ -7,7 +7,7 @@ import { basename, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inferSessionProject, launchDirectoryName, readSessionIndex } from "../replay/lib/session-project.mjs";
 
-const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
+const ARCHIVE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MTIME_PRECISION_TOLERANCE_MS = 0.002;
 
 class TranscriptChangedDuringCopyError extends Error {}
@@ -104,18 +104,18 @@ async function listArchiveFiles(destinationDirectory) {
   }
 }
 
-async function getArchiveUsage(destinationDirectory) {
+async function pruneArchive(destinationDirectory, now = Date.now()) {
   const entries = await listArchiveFiles(destinationDirectory);
-  let totalBytes = 0;
-  let oldestMtime = Number.POSITIVE_INFINITY;
-
+  let removedCount = 0;
   for (const entry of entries) {
-    const fileStat = await stat(join(destinationDirectory, entry.name));
-    totalBytes += fileStat.size;
-    oldestMtime = Math.min(oldestMtime, fileStat.mtimeMs);
+    const filePath = join(destinationDirectory, entry.name);
+    const fileStat = await stat(filePath);
+    if (now - fileStat.mtimeMs > ARCHIVE_RETENTION_MS) {
+      await unlink(filePath);
+      removedCount += 1;
+    }
   }
-
-  return { totalBytes, oldestMtime };
+  return removedCount;
 }
 
 async function copyTranscript(sourcePath, destinationPath, sourceStat, copyFileImpl = copyFile) {
@@ -225,11 +225,7 @@ async function archiveDirectory({ transcriptsDirectory, destinationDirectory, dr
     }
   }
 
-  const archiveUsage = await getArchiveUsage(destinationDirectory);
-  if (archiveUsage.totalBytes > MAX_ARCHIVE_BYTES && Number.isFinite(archiveUsage.oldestMtime)) {
-    const oldestMonth = new Date(archiveUsage.oldestMtime).toISOString().slice(0, 7);
-    process.stderr.write(`WARN: transcript archive exceeds 2 GiB; oldest month=${oldestMonth}\n`);
-  }
+  await pruneArchive(destinationDirectory);
 
   return {
     plannedCount: pendingCopies.length,
@@ -418,6 +414,13 @@ async function archiveAll({ projectDirectory, projectsDirectory, homeDirectory, 
       plannedCount: result.plannedCount,
       copiedCount: result.copiedCount,
     });
+  }
+
+  if (!dryRun) {
+    const archiveEntries = await readdir(archiveRoot, { withFileTypes: true }).catch(() => []);
+    for (const entry of archiveEntries) {
+      if (entry.isDirectory()) await pruneArchive(join(archiveRoot, entry.name));
+    }
   }
 
   const sessions = await collectSessionIndex({
