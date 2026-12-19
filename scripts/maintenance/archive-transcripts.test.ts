@@ -428,4 +428,18 @@ describe("会話記録アーカイブ", () => {
 
     expect(readdirSync(destinationDirectory)).toEqual(["recent.jsonl"]);
   });
+
+  it("7日より古い原本は控えにコピーしない", async () => {
+    const projectDirectory = createScratchDirectory();
+    const sourceDirectory = join(projectDirectory, "source");
+    mkdirSync(sourceDirectory, { recursive: true });
+    const sourcePath = join(sourceDirectory, "old-source.jsonl");
+    writeFileSync(sourcePath, "old source\n");
+    const oldMtime = new Date(Date.now() - 8 * DAY_MS);
+    utimesSync(sourcePath, oldMtime, oldMtime);
+
+    const result = await archiveTranscripts({ projectDirectory, sourceDirectory });
+
+    expect(result.copiedCount).toBe(0);
+  });
 });

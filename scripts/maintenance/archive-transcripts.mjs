@@ -104,15 +104,27 @@ async function listArchiveFiles(destinationDirectory) {
   }
 }
 
+function isMissingFileError(error) {
+  return Boolean(error && typeof error === "object" && "code" in error && error.code === "ENOENT");
+}
+
+function isOutsideRetention(fileStat, now = Date.now()) {
+  return now - fileStat.mtimeMs > ARCHIVE_RETENTION_MS;
+}
+
 async function pruneArchive(destinationDirectory, now = Date.now()) {
   const entries = await listArchiveFiles(destinationDirectory);
   let removedCount = 0;
   for (const entry of entries) {
     const filePath = join(destinationDirectory, entry.name);
-    const fileStat = await stat(filePath);
-    if (now - fileStat.mtimeMs > ARCHIVE_RETENTION_MS) {
-      await unlink(filePath);
-      removedCount += 1;
+    try {
+      const fileStat = await stat(filePath);
+      if (isOutsideRetention(fileStat, now)) {
+        await unlink(filePath);
+        removedCount += 1;
+      }
+    } catch (error) {
+      if (!isMissingFileError(error)) throw error;
     }
   }
   return removedCount;
@@ -194,6 +206,7 @@ async function archiveDirectory({ transcriptsDirectory, destinationDirectory, dr
     const sourcePath = join(transcriptsDirectory, entry.name);
     const destinationPath = join(destinationDirectory, entry.name);
     const sourceStat = await stat(sourcePath);
+    if (isOutsideRetention(sourceStat)) continue;
     const destinationStat = await readDestinationStat(destinationPath);
     if (!hasSameSnapshot(sourceStat, destinationStat)) {
       pendingCopies.push({ sourcePath, destinationPath, sourceStat });
@@ -379,9 +392,16 @@ async function countDirectoryPlannedCopiesByProject({ transcriptsDirectory, laun
 }
 
 async function writeSessionIndex(archiveRoot, sessions) {
-  if (sessions.length === 0) return;
+  const indexPath = join(archiveRoot, "sessions-index.json");
+  if (sessions.length === 0) {
+    const hasIndex = await stat(indexPath).then(() => true, (error) => {
+      if (isMissingFileError(error)) return false;
+      throw error;
+    });
+    if (!hasIndex) return;
+  }
   await mkdir(archiveRoot, { recursive: true });
-  await writeFile(join(archiveRoot, "sessions-index.json"), `${JSON.stringify({ version: 1, sessions }, null, 2)}\n`, "utf8");
+  await writeFile(indexPath, `${JSON.stringify({ version: 1, sessions }, null, 2)}\n`, "utf8");
 }
 
 async function archiveAll({ projectDirectory, projectsDirectory, homeDirectory, dryRun, copyFileImpl }) {
@@ -417,7 +437,10 @@ async function archiveAll({ projectDirectory, projectsDirectory, homeDirectory, 
   }
 
   if (!dryRun) {
-    const archiveEntries = await readdir(archiveRoot, { withFileTypes: true }).catch(() => []);
+    const archiveEntries = await readdir(archiveRoot, { withFileTypes: true }).catch((error) => {
+      if (isMissingFileError(error)) return [];
+      throw error;
+    });
     for (const entry of archiveEntries) {
       if (entry.isDirectory()) await pruneArchive(join(archiveRoot, entry.name));
     }
