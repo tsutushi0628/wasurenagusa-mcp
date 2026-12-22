@@ -15,7 +15,7 @@ export const DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001";
 export const DEFAULT_MODELS: Record<LLMProvider, string> = {
   gemini: "gemini-3.1-flash-lite",
   openai: "gpt-5-nano",
-  anthropic: "claude-haiku-5-5",
+  anthropic: "haiku", // 種類の名前。呼ぶときに公式の一覧から最新を選ぶ（latestAnthropicModel）
 };
 
 // 各社の REST API を fetch で直接呼ぶ（2026-10 に Genkit から置き換え）。
@@ -106,13 +106,33 @@ interface AnthropicMessagesResponse {
   content?: { type: string; text?: string }[];
 }
 
+const latestAnthropicModels = new Map<string, string>();
+
+async function latestAnthropicModel(family: string, apiKey: string): Promise<string> {
+  const known = latestAnthropicModels.get(family);
+  if (known) return known;
+  const response = await fetchImpl("https://api.anthropic.com/v1/models?limit=1000", {
+    headers: { "x-api-key": apiKey, "anthropic-version": ANTHROPIC_API_VERSION },
+  });
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    throw new LLMApiError(response.status, `LLM API request failed: ${response.status} ${response.statusText} ${detail.slice(0, 500)}`);
+  }
+  const { data } = (await response.json()) as { data: { id: string; created_at: string }[] };
+  const models = data.filter((item) => item.id.startsWith(`claude-${family}-`));
+  if (models.length === 0) throw new Error(`モデルの一覧に claude-${family} がありません`);
+  const latest = models.reduce((a, b) => (Date.parse(b.created_at) > Date.parse(a.created_at) ? b : a)).id;
+  latestAnthropicModels.set(family, latest);
+  return latest;
+}
+
 async function generateWithAnthropic(model: string, prompt: string): Promise<string> {
   const apiKey = requireKey(config.anthropicApiKey, "ANTHROPIC_API_KEY");
   const json = (await postJson(
     ANTHROPIC_MESSAGES_URL,
     { "x-api-key": apiKey, "anthropic-version": ANTHROPIC_API_VERSION },
     {
-      model,
+      model: /^(opus|sonnet|haiku|fable)$/.test(model) ? await latestAnthropicModel(model, apiKey) : model,
       max_tokens: ANTHROPIC_MAX_OUTPUT_TOKENS,
       messages: [{ role: "user", content: prompt }],
     }
@@ -185,6 +205,7 @@ export function createEmbedTextFn(): EmbedTextFn {
 
 /** テスト用: キャッシュをリセット（直接呼び出しになりキャッシュは持たないが、呼び出し側との互換のため残す） */
 export function resetLLMCache(): void {
+  latestAnthropicModels.clear();
   fetchImpl = (...args) => fetch(...args);
 }
 

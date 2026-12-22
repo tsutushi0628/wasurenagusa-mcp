@@ -22,11 +22,21 @@ import {
   setFetchForTesting,
 } from "./provider.js";
 
+const MODELS_URL = "https://api.anthropic.com/v1/models?limit=1000";
+const modelList = {
+  data: [
+    { id: "claude-haiku-old", created_at: "2025-10-15T00:00:00Z" },
+    { id: "claude-opus-new", created_at: "2026-12-21T00:00:00Z" },
+    { id: "claude-haiku-new", created_at: "2026-10-07T18:00:00Z" },
+  ],
+};
+
 type Captured = { url: string; init: RequestInit };
 
 function fakeFetch(body: unknown, status = 200): { calls: Captured[]; fn: typeof fetch } {
   const calls: Captured[] = [];
   const fn = (async (url: string | URL | Request, init?: RequestInit) => {
+    if (String(url) === MODELS_URL) return new Response(JSON.stringify(modelList), { status: 200 });
     calls.push({ url: String(url), init: init ?? {} });
     return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
   }) as typeof fetch;
@@ -108,7 +118,7 @@ describe("llm/provider（各社 REST API の直接呼び出し）", () => {
     expect(headersOf(calls[0])["x-api-key"]).toBe("a-key");
     expect(headersOf(calls[0])["anthropic-version"]).toBe("2023-06-01");
     expect(JSON.parse(String(calls[0].init.body))).toEqual({
-      model: DEFAULT_MODELS.anthropic,
+      model: "claude-haiku-new",
       max_tokens: 4096,
       messages: [{ role: "user", content: "hi" }],
     });
@@ -128,6 +138,7 @@ describe("llm/provider（各社 REST API の直接呼び出し）", () => {
       const urls: string[] = [];
       const bodies: unknown[] = [];
       const fn = (async (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url) === MODELS_URL) return new Response(JSON.stringify(modelList), { status: 200 });
         urls.push(String(url));
         bodies.push(JSON.parse(String(init?.body)));
         if (String(url).includes("anthropic.com")) return new Response(JSON.stringify(anthropic.body), { status: anthropic.status });
