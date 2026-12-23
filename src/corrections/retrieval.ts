@@ -27,6 +27,8 @@ const TOPIC_KEY_TERMS: Record<string, readonly string[]> = {
   storage_location: ["保存", "配置", "一時", "成果物"],
   model_routing: ["モデル", "経路", "担当", "利用枠"],
 };
+/** どの作業の発言にも出る語。話題の候補を引くのには使うが、この語が重なっただけでは関係があると見なさない。 */
+const COMMON_TOPIC_TERMS = new Set(["報告", "確認", "設計", "実装", "作業", "保存"]);
 const OWNER_SCOPE_BEHAVIOR_TOPIC_KEYS = new Set(["tone", "response_policy", "expression_policy"]);
 const OWNER_SCOPE_PROJECT_TARGET_TERMS = [
   "api", "アプリ", "画面", "コード", "ファイル", "社外向け", "ブランド",
@@ -262,27 +264,33 @@ function inferCorrectionTopicKeys(query: string): string[] {
   return topics;
 }
 
+/** 発言と決まりの両方に、その話題の同じ語があるか。 */
+function sharesTopicTerm(topicKey: string, query: string, ruleText: string): boolean {
+  const normalizedQuery = query.normalize("NFKC").toLocaleLowerCase("en-US");
+  const normalizedRule = ruleText.normalize("NFKC").toLocaleLowerCase("en-US");
+  return (TOPIC_KEY_TERMS[topicKey] ?? []).some((term) =>
+    !COMMON_TOPIC_TERMS.has(term) && normalizedQuery.includes(term) && normalizedRule.includes(term));
+}
+
+/** 話題が同じだけでは関係ありとせず、決まりの中身と発言の語が重なる度合いで決める。 */
 export function scoreCorrectionRelevance(input: {
   query: string;
   queryTerms: readonly string[];
   ruleText: string;
   topicKey: string;
-  topicKeys?: readonly string[];
   toolNames?: readonly string[];
   conditionKey?: string;
 }): number | null {
-  const queryTopicKeys = new Set([...inferCorrectionTopicKeys(input.query), ...(input.topicKeys ?? [])]);
-  const topicMatches = queryTopicKeys.has(input.topicKey);
+  const topicTermShared = sharesTopicTerm(input.topicKey, input.query, input.ruleText);
   if (input.topicKey === "model_routing") {
     if (!modelRouteMatches({ topicKey: input.topicKey, conditionKey: input.conditionKey ?? "" }, extractModelRoutingAssignments(input.query))) {
       return null;
     }
     return 1;
   }
-  if (topicMatches) return 1;
 
   const targetTerms = input.queryTerms.filter((term) => !isModelOrToolTerm(term, input.toolNames ?? []));
-  if (targetTerms.length === 0) return null;
+  if (targetTerms.length === 0) return topicTermShared ? MIN_RELEVANCE : null;
 
   const normalizedRule = input.ruleText.normalize("NFKC").toLocaleLowerCase("en-US");
   const matchedTerms = targetTerms.filter((term) =>
@@ -290,10 +298,11 @@ export function scoreCorrectionRelevance(input: {
   );
   const longTargetMatched = matchedTerms.some((term) => Array.from(term).length >= 3);
   const shortTargetMatches = matchedTerms.filter((term) => Array.from(term).length === 2);
-  if (!longTargetMatched && shortTargetMatches.length < 2) return null;
+  if (!topicTermShared && !longTargetMatched && shortTargetMatches.length < 2) return null;
 
   const targetMatchRate = matchedTerms.length / targetTerms.length;
-  const relevance = (0.6 * targetMatchRate) + (0.4 * diceCoefficient(input.query, input.ruleText));
+  const contentRelevance = (0.6 * targetMatchRate) + (0.4 * diceCoefficient(input.query, input.ruleText));
+  const relevance = topicTermShared ? MIN_RELEVANCE + ((1 - MIN_RELEVANCE) * contentRelevance) : contentRelevance;
   if (relevance < MIN_RELEVANCE) return null;
   return relevance;
 }
@@ -616,7 +625,6 @@ export function retrieveCorrectionCandidates(
         ruleText: rule.ruleText,
         topicKey: rule.topicKey,
         conditionKey: rule.conditionKey,
-        topicKeys: input.topicKeys,
         toolNames: input.toolNames,
       }),
     }))

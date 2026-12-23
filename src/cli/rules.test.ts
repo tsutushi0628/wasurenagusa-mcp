@@ -61,7 +61,7 @@ describe("wasurenagusa-rules の場面コマンド", () => {
     recordExplicitRule(storage, { rule, scene: "GCP・デプロイ", project });
     storage.close();
     writeScenes([{ ...scene, notes: [rule, ...scene.notes] }]);
-    const expected = `オーナーの過去の指摘（今回関係）\n- ${rule}\n\n場面の注意（今回関係）\n[${scene.title}]\n- ${scene.notes[0]}\n`;
+    const expected = `オーナーの過去の指摘\n- ${rule}\n\n場面の注意\n[${scene.title}]\n- ${scene.notes[0]}\n`;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       output = "";
@@ -75,7 +75,7 @@ describe("wasurenagusa-rules の場面コマンド", () => {
     openFixtureStorage().close();
     writeScenes([scene]);
     expect(await main(["inject-sub", "--query", "GCLOUD"])).toBe(0);
-    expect(output).toBe(`場面の注意（今回関係）\n[${scene.title}]\n- ${scene.notes[0]}\n`);
+    expect(output).toBe(`場面の注意\n[${scene.title}]\n- ${scene.notes[0]}\n`);
   });
 
   it.each(["missing", "unopenable", "index-only"])("inject-subは指摘を取得できなくても場面の注意だけを出す (%s)", async (databaseState) => {
@@ -128,7 +128,7 @@ describe("wasurenagusa-rules の場面コマンド", () => {
     expect(signal?.aborted).toBe(true);
     expect(await result).toBe(0);
     expect(Date.now() - startedAt).toBe(2500);
-    expect(output).toBe(`オーナーの過去の指摘（今回関係）\n- ${rule}\n\n場面の注意（今回関係）\n[${scene.title}]\n- ${scene.notes[0]}\n`);
+    expect(output).toBe(`オーナーの過去の指摘\n- ${rule}\n\n場面の注意\n[${scene.title}]\n- ${scene.notes[0]}\n`);
     expect(errors).toBe("");
   });
 

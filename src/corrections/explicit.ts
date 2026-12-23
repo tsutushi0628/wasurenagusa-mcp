@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { SQLiteStorage } from "../storage/sqlite.js";
 import { correctionGraduationExclusionSql, revokeCorrectionGraduationForEvidence, type GraduationMode } from "./graduation.js";
+import { CORRECTION_HEADER } from "./render.js";
 import { retrieveCorrectionCandidates } from "./retrieval.js";
 
 export const EXPLICIT_TOPIC_KEY = "explicit";
@@ -226,14 +227,14 @@ export function renderRulesForSubagent(
   const retrieval = retrieveCorrectionCandidates(storage, { project: input.project, scope: "general", query: input.query, at });
   const seen = new Set<string>();
   const picked: Array<{ ruleText: string }> = [];
-  for (const rule of [...retrieval.related, ...retrieval.projectRules]) {
+  for (const rule of retrieval.related) {
     if (seen.has(rule.bundleKey) || !rule.ruleText.trim()) continue;
     seen.add(rule.bundleKey);
     picked.push({ ruleText: rule.ruleText });
     if (picked.length >= limit) break;
   }
   if (picked.length === 0) return "";
-  return `オーナーの過去の指摘（今回関係）\n${renderRuleLines(picked)}`;
+  return `${CORRECTION_HEADER}\n${renderRuleLines(picked)}`;
 }
 
 /** Stop 用: transcript の記録列に記録ツール呼び出しがあるか。 */
@@ -259,7 +260,10 @@ export function countExplicitRules(db: Pick<Database.Database, "prepare">): { bu
   return { bundles, evidence };
 }
 
-const EXPLICIT_STOPWORDS = new Set(["ok", "はい", "うん", "keep-alive", "alive", "keep","する", "して", "ください", "下さい", "ほしい", "欲しい", "こと", "もの", "ため", "よう", "とき", "それ", "これ", "あれ", "どれ", "ので", "から", "まで", "です", "ます", "した", "いる", "ある", "なる", "できる", "お願い", "おねがい", "たい", "ない", "よろしく"]);
+/** エディタが発言の前に付ける「開いているファイル・選択範囲」の札。オーナーの言葉ではないので照合に使わない。 */
+const EDITOR_CONTEXT = /<(ide_[a-z_]+)>[\s\S]*?<\/\1>/gu;
+
+const EXPLICIT_STOPWORDS = new Set(["ok", "and", "the", "for", "not", "but", "with", "this", "that", "you", "are", "from", "はい", "うん", "keep-alive", "alive", "keep","する", "して", "ください", "下さい", "ほしい", "欲しい", "こと", "もの", "ため", "よう", "とき", "それ", "これ", "あれ", "どれ", "ので", "から", "まで", "です", "ます", "した", "いる", "ある", "なる", "できる", "お願い", "おねがい", "たい", "ない", "よろしく"]);
 
 function normalizeText(value: string): string {
   return value.normalize("NFKC").toLocaleLowerCase("en-US");
@@ -312,36 +316,57 @@ function containsTerm(haystack: string, term: ExplicitTerm): boolean {
   return false;
 }
 
-/** 依頼文と規則（場面＋規則文＋過去の原文）の近さ。0〜1。内容語の被覆と、場面との bigram 一致の合成。 */
-export function scoreExplicitRule(query: string, scene: string, rule: string, terms: ExplicitTerm[] = explicitQueryTerms(query), excerpts = ""): number {
-  const wholeTerms = terms.filter((term) => term.weight > 1);
-  if (wholeTerms.length < 2) return 0;
-  const haystack = normalizeText(`${scene} ${rule} ${excerpts}`);
-  let matchedWeight = 0;
-  let totalWeight = 0;
-  let matchedWhole = 0;
-  for (const term of terms) {
-    totalWeight += term.weight;
-    if (containsTerm(haystack, term)) {
-      matchedWeight += term.weight;
-      if (term.weight > 1) matchedWhole += 1;
-    }
-  }
-  if (matchedWhole === 0) return 0;
-  const coverage = totalWeight === 0 ? 0 : matchedWeight / totalWeight;
-  const queryBigrams = bigrams(query);
-  const sceneBigrams = bigrams(scene);
-  let hit = 0;
-  let sceneTotal = 0;
-  for (const [key, count] of sceneBigrams) {
-    sceneTotal += count;
-    hit += Math.min(count, queryBigrams.get(key) ?? 0);
-  }
-  const sceneOverlap = sceneTotal === 0 ? 0 : hit / sceneTotal;
-  return Math.min(1, 0.6 * coverage + 0.6 * sceneOverlap);
+export interface ExplicitRuleDocument { scene: string; rule: string; excerpts?: string }
+
+/** 規則全体での珍しさ。1件にしか無い語は1に近く、多くの規則にある語（確認・報告など）は0に近い。2乗で、ありふれた語をさらに軽くする。 */
+function rarity(documentCount: number, frequency: number): number {
+  if (frequency === 0) return 1;
+  return (Math.log(1 + documentCount / frequency) / Math.log(1 + documentCount)) ** 2;
 }
 
-export const EXPLICIT_MIN_RELEVANCE = 0.3;
+/**
+ * 依頼文と各規則（場面＋規則文＋過去の原文）の近さ。0〜1。内容語の被覆と、場面との bigram 一致の合成。
+ * どちらも語の珍しさで重みを付ける。多くの規則に出る語が1つ2つ重なっただけでは、関係があると見なさない。
+ */
+export function scoreExplicitRules(query: string, documents: readonly ExplicitRuleDocument[], terms: ExplicitTerm[] = explicitQueryTerms(query)): number[] {
+  const totalWeight = terms.reduce((total, { weight }) => total + weight, 0);
+  if (terms.filter(({ weight }) => weight > 1).length < 2) return documents.map(() => 0);
+  const matches = documents.map(({ scene, rule, excerpts = "" }) => {
+    const haystack = normalizeText(`${scene} ${rule} ${excerpts}`);
+    return terms.map((term) => containsTerm(haystack, term));
+  });
+  const termRarities = terms.map((_, index) => rarity(documents.length, matches.filter((matched) => matched[index]).length));
+  const queryBigrams = bigrams(query);
+  const sceneBigrams = documents.map(({ scene }) => bigrams(scene));
+  const bigramFrequencies = new Map<string, number>();
+  for (const counts of sceneBigrams) {
+    for (const key of counts.keys()) bigramFrequencies.set(key, (bigramFrequencies.get(key) ?? 0) + 1);
+  }
+  return documents.map((_, documentIndex) => {
+    let matchedWeight = 0;
+    let matchedWhole = 0;
+    terms.forEach(({ weight }, index) => {
+      if (!matches[documentIndex][index]) return;
+      matchedWeight += weight * termRarities[index];
+      if (weight > 1) matchedWhole += 1;
+    });
+    if (matchedWhole === 0) return 0;
+    let hit = 0;
+    let sceneTotal = 0;
+    for (const [key, count] of sceneBigrams[documentIndex]) {
+      sceneTotal += count;
+      hit += Math.min(count, queryBigrams.get(key) ?? 0) * rarity(documents.length, bigramFrequencies.get(key) ?? 0);
+    }
+    const sceneOverlap = sceneTotal === 0 ? 0 : hit / sceneTotal;
+    return Math.min(1, 0.6 * (matchedWeight / totalWeight) + 0.6 * sceneOverlap);
+  });
+}
+
+/**
+ * 実際の発言142件と、同じ指摘を2回以上受けた決まりの原文246件で決めた値（2026-12-23）。
+ * 前の採点（0.3）と比べ、出す件数は4割強減り、もう一度出すべき決まりを出せた率は 0.38 → 0.35。
+ */
+export const EXPLICIT_MIN_RELEVANCE = 0.12;
 
 export interface ScoredExplicitRule { bundleKey: string; version: number; ruleText: string; scene: string; visibility: "owner" | "project"; project: string; relevance: number; lastSeenAt: string; occurrenceCount: number }
 
@@ -350,7 +375,8 @@ export function rankExplicitRules(
   db: Pick<Database.Database, "prepare">,
   input: { query: string; project: string; limit?: number; minRelevance?: number; graduationMode?: GraduationMode },
 ): ScoredExplicitRule[] {
-  const terms = explicitQueryTerms(input.query);
+  const query = input.query.replace(EDITOR_CONTEXT, " ");
+  const terms = explicitQueryTerms(query);
   if (terms.length === 0) return [];
   const rows = db.prepare(`
     SELECT b.bundle_key, b.version, b.rule_text, m.title AS scene, b.visibility, b.project, b.last_seen_at, b.occurrence_count,
@@ -362,11 +388,14 @@ export function rankExplicitRules(
       ${correctionGraduationExclusionSql(db, input.graduationMode)}
   `).all(EXPLICIT_TOPIC_KEY, input.project) as Array<{ bundle_key: string; version: number; rule_text: string; scene: string; visibility: "owner" | "project"; project: string; last_seen_at: string; occurrence_count: number; excerpts: string | null }>;
   const minRelevance = input.minRelevance ?? EXPLICIT_MIN_RELEVANCE;
+  const scores = scoreExplicitRules(
+    query, rows.map((row) => ({ scene: row.scene, rule: row.rule_text, excerpts: row.excerpts ?? "" })), terms,
+  );
   return rows
-    .map((row) => ({
+    .map((row, index) => ({
       bundleKey: row.bundle_key, version: row.version, ruleText: row.rule_text, scene: row.scene, visibility: row.visibility,
       project: row.project, lastSeenAt: row.last_seen_at, occurrenceCount: row.occurrence_count,
-      relevance: scoreExplicitRule(input.query, row.scene, row.rule_text, terms, row.excerpts ?? ""),
+      relevance: scores[index],
     }))
     .filter((row) => row.relevance >= minRelevance)
     .sort((left, right) => right.relevance - left.relevance || right.occurrenceCount - left.occurrenceCount || Date.parse(right.lastSeenAt) - Date.parse(left.lastSeenAt) || left.bundleKey.localeCompare(right.bundleKey))

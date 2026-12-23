@@ -83,7 +83,7 @@ export async function judgeScenes(
     const apiKey = await readApiKey(controller.signal);
     if (!apiKey || controller.signal.aborted) return null;
     const questions = Object.fromEntries(scenes.map(({ id, applies, notApplies }) => {
-      const instructions = `いまの場面は、次の場面に当たるか: ${applies}`;
+      const instructions = `いま頼まれている作業は、次の場面に当たるか（言葉が似ているだけなら当たらない）: ${applies}`;
       if (notApplies === undefined) return [id, { type: "noul", instructions }];
       return [id, { type: "noul", instructions, criteria: { true: applies, false: notApplies } }];
     }));

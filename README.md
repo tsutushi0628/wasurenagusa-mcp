@@ -325,7 +325,7 @@ wasurenagusa supports two output modes for the SessionStart Hook, configurable p
 | Mode | Description | Best for |
 |------|-------------|----------|
 | **injection** (default) | Injects full memory text at session start | Environments without sub-agents (Cursor, Windsurf, etc.) |
-| **agent** | Injects minimal index at session start + memory-recall reminder on each user message. Details retrieved on-demand via sub-agents | Claude Code + Agent Teams |
+| **agent** | Injects only relevant past corrections and a short usage note. Memories are retrieved on-demand via sub-agents | Claude Code + Agent Teams |
 
 ### Configuration
 

@@ -47,11 +47,11 @@ describe("judgeScenes", () => {
       state,
       model: "jev-latest",
       questions: {
-        a: { type: "noul", instructions: "いまの場面は、次の場面に当たるか: 当たる場面の文",
+        a: { type: "noul", instructions: "いま頼まれている作業は、次の場面に当たるか（言葉が似ているだけなら当たらない）: 当たる場面の文",
           criteria: { true: "当たる場面の文", false: "当たらない場面の文" } },
-        b: { type: "noul", instructions: "いまの場面は、次の場面に当たるか: 確認するとき" },
-        c: { type: "noul", instructions: "いまの場面は、次の場面に当たるか: 保存するとき" },
-        d: { type: "noul", instructions: "いまの場面は、次の場面に当たるか: 終了するとき" },
+        b: { type: "noul", instructions: "いま頼まれている作業は、次の場面に当たるか（言葉が似ているだけなら当たらない）: 確認するとき" },
+        c: { type: "noul", instructions: "いま頼まれている作業は、次の場面に当たるか（言葉が似ているだけなら当たらない）: 保存するとき" },
+        d: { type: "noul", instructions: "いま頼まれている作業は、次の場面に当たるか（言葉が似ているだけなら当たらない）: 終了するとき" },
       },
     });
   });

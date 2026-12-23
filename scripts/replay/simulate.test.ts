@@ -160,7 +160,7 @@ describe("scratchストア初期化", () => {
     };
     let runtime;
     try {
-      execFileSync("pnpm", ["exec", "tsc", "--outDir", compiledRoot, "--declaration", "false"], {
+      execFileSync(process.execPath, [join(process.cwd(), "node_modules", "typescript", "bin", "tsc"), "--outDir", compiledRoot, "--declaration", "false"], {
         cwd: process.cwd(),
         stdio: "pipe",
       });

@@ -20,8 +20,8 @@ describe("nightly CLI entries with MEMORY_DIR", () => {
     compiledRoot = join(tempDir, "compiled");
     memoryPath = join(tempDir, "synthetic-memory");
     mkdirSync(compiledRoot, { recursive: true });
-    execFileSync("pnpm", [
-      "exec", "tsc", "--rootDir", ".", "--outDir", compiledRoot,
+    execFileSync(process.execPath, [
+      join(packageRoot, "node_modules", "typescript", "bin", "tsc"), "--rootDir", ".", "--outDir", compiledRoot,
       "--declaration", "false", "--sourceMap", "false",
     ], { cwd: packageRoot, stdio: "pipe" });
     copyFileSync(join(packageRoot, "package.json"), join(compiledRoot, "package.json"));

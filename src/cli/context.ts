@@ -35,7 +35,7 @@ import {
   type CorrectionHookEventKind,
   type CorrectionMetricStageDurations,
 } from "../observability/correction-metrics.js";
-import { buildInjection, BENIGN_SKIP_LABELS } from "../injection/builder.js";
+import { buildInjection } from "../injection/builder.js";
 import {
   DEFAULT_INJECTION_TOKEN_BUDGET,
   enforceInjectionTokenBudget,
@@ -884,20 +884,16 @@ async function buildSessionStartBody(
   const remainingBudget = correctionEnabled
     ? Math.max(0, budgetTokens - estimateTokens(correctionRender.text) - 1)
     : budgetTokens;
-  const indexBudget = correctionEnabled ? Math.min(5000, remainingBudget) : budgetTokens;
+  const principleBudget = correctionEnabled ? Math.min(5000, remainingBudget) : budgetTokens;
   requireHookTime(deadlineAt);
-  const injectionResult = buildInjection(storage, sessionProject, indexBudget);
-  const deficiencySkips = injectionResult.skipped.filter((label) => !BENIGN_SKIP_LABELS.has(label));
-  if (deficiencySkips.length > 0) {
-    console.error("[injection] 素材欠損/切り詰め:", deficiencySkips.join(", "));
-    await increment(memoryPath, "injection_skipped_count", deficiencySkips.length);
+  const injectionResult = buildInjection(storage, principleBudget);
+  if (injectionResult.skipped.length > 0) {
+    console.error("[injection] 素材欠損/切り詰め:", injectionResult.skipped.join(", "));
+    await increment(memoryPath, "injection_skipped_count", injectionResult.skipped.length);
     requireHookTime(deadlineAt);
   }
   requireHookTime(deadlineAt);
-  const [dreamContent, successContent] = await Promise.all([
-    getDreamContent(storage, sessionProject),
-    getSuccessContent(storage, sessionProject),
-  ]);
+  const successContent = await getSuccessContent(storage, sessionProject);
   requireHookTime(deadlineAt);
   const ownerProfile = await loadOwnerProfile(memoryPath);
   requireHookTime(deadlineAt);
@@ -906,10 +902,7 @@ async function buildSessionStartBody(
 
   const output: string[] = [];
   if (correctionRender.text) output.push(correctionRender.text);
-  output.push("## 記憶インデックス（詳細はサブエージェント経由で memory_get_detail を使用）\n");
-  output.push(injectionResult.text || "（対象なし）");
-  output.push("");
-  if (dreamContent) output.push(dreamContent + "\n");
+  if (injectionResult.text) output.push(injectionResult.text + "\n");
   if (successContent) output.push(successContent + "\n");
 
   if (ownerProfile) {
@@ -918,10 +911,9 @@ async function buildSessionStartBody(
     output.push("");
   }
 
-  output.push("## メモリ活用ルール");
-  output.push("- 詳細が必要な場合はサブエージェントに memory_search / memory_get_detail を委譲すること");
-  output.push("- メインコンテキストに記憶の生データを持ち込まない");
-  output.push("- 「覚えろ」と言われたら memory_save で保存すること（MEMORY.mdへの書き込み禁止）");
+  output.push("## 記憶の使い方");
+  output.push("- 過去の記憶が要る→サブに memory_search・memory_get_detail を任せる。生データを会話に入れない");
+  output.push("- 「覚えろ」→memory_save");
 
   const body = output.join("\n");
   if (!correctionEnabled) {
@@ -1027,40 +1019,6 @@ function recordPendingOutput(
     if (result.changes !== 1) throw new Error("pending correction output record failed");
     return hasOutputLedger;
   });
-}
-
-/**
- * heart-extension F3: 直近24時間以内の dream エントリ1件を
- * "### 今朝の夢\n${content}" の文字列で返す。
- * 0件 / 期間外 / 失敗時は空文字（セクション省略）。
- */
-export async function getDreamContent(
-  storage: SQLiteStorage,
-  currentProject: string,
-): Promise<string> {
-  try {
-    const result = storage.search({
-      query: "",
-      category: "dream",
-      project: currentProject,
-      limit: 1,
-    });
-    if (result.results.length === 0) return "";
-
-    const detail = storage.getDetail({ ids: [result.results[0].id] });
-    const entry = detail.entries[0];
-    if (!entry) return "";
-
-    const ts = new Date(entry.timestamp).getTime();
-    if (Number.isNaN(ts)) return "";
-    const ageMs = Date.now() - ts;
-    const ageHours = ageMs / (1000 * 60 * 60);
-    if (ageHours >= 24) return "";
-
-    return `### 今朝の夢\n${entry.content}`;
-  } catch {
-    return "";
-  }
 }
 
 /**

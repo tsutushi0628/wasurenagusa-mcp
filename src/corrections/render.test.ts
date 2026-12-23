@@ -36,7 +36,7 @@ describe("renderCorrectionRules", () => {
     const result = renderCorrectionRules({ trigger: "prompt", rules: [candidate] });
     const expectedBodyHash = createHash("sha256").update("（仮）合成規則。", "utf8").digest("hex");
 
-    expect(result.text).toContain("（仮）は未確定");
+    expect(result.text).toContain("（（仮）＝未確定）");
     expect(result.text).toContain("（仮）合成規則。");
     expect(result.ledger[0]?.bodyHash).toBe(expectedBodyHash);
   });

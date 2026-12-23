@@ -8,8 +8,8 @@ import {
 
 export const CORRECTION_OMISSION_MARKER = "（残りは省略）";
 
-const CORRECTION_HEADER = "オーナーの過去の指摘（今回関係）";
-const PROVISIONAL_CORRECTION_HEADER = "オーナーの過去の指摘（今回関係。（仮）は未確定）";
+export const CORRECTION_HEADER = "オーナーの過去の指摘";
+const PROVISIONAL_CORRECTION_HEADER = "オーナーの過去の指摘（（仮）＝未確定）";
 
 export type CorrectionRuleDelivery = "start" | "restore" | "refresh" | "related" | "candidate";
 

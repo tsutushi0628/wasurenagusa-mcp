@@ -6,14 +6,14 @@ import fc from "fast-check";
 
 import { SQLiteStorage } from "../storage/sqlite.js";
 import { config } from "../config.js";
-import { buildInjection, MINIMAL_INDEX_LIMIT } from "./builder.js";
+import { buildInjection } from "./builder.js";
 import { estimateTokens } from "./budget.js";
 
 /**
  * 注入ビルダ（buildInjection）の業務要件を検証する（タスク4.2）。
  *
- * 業務要件（design.md「昇格の人間ゲート」「最小索引」「禁止フォールバック#1」）:
- *   1. 注入本文が最小索引と approved かつ有効期限内の原則のみで構成される
+ * 業務要件（design.md「昇格の人間ゲート」「禁止フォールバック#1」）:
+ *   1. 注入本文が approved かつ有効期限内の原則だけで構成され、記憶の題名も本文も載らない
  *      （未承認proposed・失効expired・却下rejectedの原則は決して出ない）
  *   2. 素材欠損時に全文フォールバックせず、スキップ理由が計数される
  *   3. 任意のDB状態でバジェット以下（PT-02相当のプロパティテスト）
@@ -40,26 +40,20 @@ describe("buildInjection: 注入本文の構成", () => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("空DBでは最小索引0件・原則0件で、全文フォールバックせず理由が積まれる", () => {
-    const result = buildInjection(storage, "myproject");
-
-    expect(result.text).not.toContain("undefined");
-    expect(result.skipped).toContain("minimal-index-empty");
+  it("空DBでは何も差し込まず、理由も積まない", () => {
+    expect(buildInjection(storage)).toEqual({ text: "", tokenCount: 0, truncated: false, skipped: [] });
   });
 
-  it("state='active'の記憶はタイトル行のみで索引に入り、本文（content）は注入されない", () => {
+  it("記憶の題名も本文も差し込まない", () => {
     storage.save({
-      category: "config",
-      title: "APIキーはSecret Manager管理",
-      content: "本文がここに漏れたら全文注入の再発なので絶対に混入しないこと",
+      category: "decision",
+      title: "合成の決定の題名",
+      content: "合成の決定の本文",
       tags: [],
       project: "myproject",
     });
 
-    const result = buildInjection(storage, "myproject");
-
-    expect(result.text).toContain("APIキーはSecret Manager管理");
-    expect(result.text).not.toContain("本文がここに漏れたら");
+    expect(buildInjection(storage).text).toBe("");
   });
 
   it("承認済み(approved)かつ有効期限内の原則のみが注入され、未承認・失効・却下は出ない", () => {
@@ -93,59 +87,40 @@ describe("buildInjection: 注入本文の構成", () => {
     });
     storage.approvePrinciple("p-expired");
 
-    const result = buildInjection(storage, "myproject");
+    const result = buildInjection(storage);
 
     expect(result.text).toContain("承認済み原則テキスト");
     expect(result.text).not.toContain("未承認原則テキスト");
     expect(result.text).not.toContain("失効原則テキスト");
   });
 
-  it("索引取得が例外を投げても、全文フォールバックせずエラー理由を積んで空文字続行する", () => {
+  it("原則の取得が例外を投げても、全文で埋め合わせずエラー理由を積んで空文字で続ける", () => {
     const brokenStorage = {
-      getMinimalIndexEntries: () => {
-        throw new Error("index unavailable");
+      getInjectablePrinciples: () => {
+        throw new Error("principles unavailable");
       },
-      getInjectablePrinciples: () => [],
     } as unknown as SQLiteStorage;
 
-    const result = buildInjection(brokenStorage, "myproject");
+    const result = buildInjection(brokenStorage);
 
-    expect(result.skipped).toContain("minimal-index-error");
-    expect(result.text).not.toContain("index unavailable");
-  });
-
-  it("索引が上限件数を超えても、返却件数はMINIMAL_INDEX_LIMIT以下に保たれる（ストレージ側の上限適用を前提に、ビルダが上限超過分を追加しない）", () => {
-    for (let i = 0; i < MINIMAL_INDEX_LIMIT + 20; i++) {
-      storage.save({
-        category: "log",
-        title: `ログ${i}`,
-        content: "内容",
-        tags: [],
-        project: "myproject",
-      });
-    }
-
-    const result = buildInjection(storage, "myproject", 100000);
-    const indexLines = result.text
-      .split("\n")
-      .filter((l) => l.startsWith("[log]"));
-
-    expect(indexLines.length).toBeLessThanOrEqual(MINIMAL_INDEX_LIMIT);
+    expect(result.skipped).toEqual(["principles-error"]);
+    expect(result.text).toBe("");
   });
 
   it("バジェット超過時は切り詰められ、skippedにbudget-truncated理由が積まれる", () => {
     for (let i = 0; i < 30; i++) {
-      storage.save({
-        category: "config",
-        title: `非常に長いタイトルを持つ設定エントリその${i}`.repeat(5),
-        content: "内容",
-        tags: [],
-        project: "myproject",
+      storage.insertPrinciple({
+        id: `p-long-${i}`,
+        text: `非常に長い原則その${i}`.repeat(5),
+        originTier: "owner_confirmed",
+        evidenceIds: ["e"],
+        validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
       });
+      storage.approvePrinciple(`p-long-${i}`);
     }
 
     const tinyBudget = 50;
-    const result = buildInjection(storage, "myproject", tinyBudget);
+    const result = buildInjection(storage, tinyBudget);
 
     expect(result.truncated).toBe(true);
     expect(result.skipped.some((s) => s.startsWith("budget-truncated"))).toBe(true);
@@ -159,8 +134,7 @@ describe("buildInjection: 注入本文の構成", () => {
       fc.property(
         fc.array(
           fc.record({
-            title: fc.string({ minLength: 1, maxLength: 200 }),
-            content: fc.string({ minLength: 0, maxLength: 5000 }),
+            text: fc.string({ minLength: 1, maxLength: 5000 }),
           }),
           { maxLength: 30 },
         ),
@@ -171,18 +145,19 @@ describe("buildInjection: 注入本文の構成", () => {
           const caseStorage = new SQLiteStorage(join(caseMemoryPath, config.sqliteFile));
           try {
             caseStorage.initialize(caseMemoryPath);
-            for (const e of entries) {
-              caseStorage.save({
-                category: "config",
-                title: e.title || "無題",
-                content: e.content,
-                tags: [],
-                project: "myproject",
+            entries.forEach(({ text }, index) => {
+              caseStorage.insertPrinciple({
+                id: `p-${index}`,
+                text,
+                originTier: "owner_confirmed",
+                evidenceIds: ["e"],
+                validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
               });
-            }
+              caseStorage.approvePrinciple(`p-${index}`);
+            });
 
             const budgetTokens = DEFAULT_INJECTION_TOKEN_BUDGET_FOR_TEST;
-            const result = buildInjection(caseStorage, "myproject", budgetTokens);
+            const result = buildInjection(caseStorage, budgetTokens);
 
             expect(result.tokenCount).toBeLessThanOrEqual(
               budgetTokens + BUDGET_MARKER_SLACK,

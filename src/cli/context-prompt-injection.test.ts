@@ -561,7 +561,7 @@ describe("context.ts: 人間のコードだけのprompt", () => {
 describe("context.ts: 発言への場面の注意", () => {
   const existingRule = "gcloud の実行先を確認する";
   const sceneNote = "本番の作業は承認を確認する";
-  const sceneText = `場面の注意（今回関係）\n[GCP・デプロイ]\n- ${sceneNote}`;
+  const sceneText = `場面の注意\n[GCP・デプロイ]\n- ${sceneNote}`;
   let projectRoot: string;
   let memoryPath: string;
   let dbPath: string;

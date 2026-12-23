@@ -634,7 +634,6 @@ function relevantCandidateRules(
         ruleText: rule.ruleText,
         topicKey: rule.topicKey,
         conditionKey: rule.conditionKey,
-        topicKeys: input.topicKeys,
         toolNames: input.toolNames,
       }),
     }))

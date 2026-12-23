@@ -7,7 +7,7 @@
  * 「注入あり」と「注入なし」で、記憶参照が効くべき代表タスクの挙動差を実測する。
  *
  * 実測する挙動差:
- *   - 「注入あり」= buildInjection() が返す最小索引＋確定原則のテキストに、
+ *   - 「注入あり」= buildInjection() が返す確定原則のテキストに、
  *     タスクが期待する記憶（expectedMemoryId）のタイトル・IDが含まれているか
  *     （＝検索を1回も呼ばずに到達できるか）。
  *   - 「注入なし」= 注入ゼロと同義。定義上、事前到達は常に不成立（0%）。
@@ -134,7 +134,7 @@ export function runComparison(budgetTokens: number = DEFAULT_INJECTION_TOKEN_BUD
   const results: TaskResult[] = withFreshStorage((storage) => {
     const now = new Date();
     seedFixtures(storage, now);
-    const injection = buildInjection(storage, undefined, budgetTokens, now);
+    const injection = buildInjection(storage, budgetTokens, now);
     return TASK_SUITE.map((task) => ({
       taskId: task.taskId,
       description: task.description,

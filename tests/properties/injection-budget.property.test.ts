@@ -105,7 +105,7 @@ describe("PT-02 注入トークンバジェット（design.md 不変条件・R-C
             storage.approvePrinciple(id, now);
           });
 
-          const result = buildInjection(storage, undefined, budgetTokens, now);
+          const result = buildInjection(storage, budgetTokens, now);
 
           // 不変条件そのもの: 注入本文の概算トークン数はバジェット以下（budget.tsの本番estimateTokensで測る）。
           expect(estimateTokens(result.text)).toBeLessThanOrEqual(budgetTokens);

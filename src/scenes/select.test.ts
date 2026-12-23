@@ -43,7 +43,7 @@ describe("selectScenes", () => {
       { id: "b", probability: 0.56 }, { id: "c", probability: 0.54 }, { id: "a", probability: 0.9 }, { id: "missing", probability: null },
     ]);
     expect(renderScenes(result.selected, [])).toEqual({
-      text: "場面の注意（今回関係）\n[場面a]\n- 注意a\n[場面b]\n- 注意b",
+      text: "場面の注意\n[場面a]\n- 注意a\n[場面b]\n- 注意b",
       emittedSceneIds: ["a", "b"],
     });
   });

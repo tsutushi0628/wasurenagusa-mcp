@@ -4,14 +4,14 @@ import { join } from "path";
 import { tmpdir } from "os";
 import { Readable } from "stream";
 
-import { estimateTokens, getDreamContent, getSuccessContent, main } from "./context.js";
+import { getSuccessContent, main } from "./context.js";
 import { SQLiteStorage } from "../storage/sqlite.js";
 import { initializeSchema } from "../storage/schema.js";
 import type { MemoryCategory } from "../types.js";
 import * as configModule from "../config.js";
 import { config } from "../config.js";
 
-describe("context.ts: SessionStartの記憶索引", () => {
+describe("context.ts: SessionStartの差し込み", () => {
   let tmpDir: string;
   let projectRoot: string;
   let storage: SQLiteStorage;
@@ -139,169 +139,23 @@ describe("context.ts: SessionStartの記憶索引", () => {
     }
   }
 
-  it("2案件と案件未所属の全7種類60件から20件を①案件decision→②案件snippet/config→③未所属decision/snippet→④その他の順に注入する", async () => {
-    const output = await runSessionStart();
-    const indexLines = output.split("\n").filter((line) => /^\[[a-z]+\] /.test(line));
-    const expectedIndices = [2, 1, 0, 56, 50, 44, 38, 32, 26, 5, 6, 4, 3, 20, 19, 18, 17, 59, 58, 57];
+  it("記憶が60件あっても、題名の一覧・夢・本文を出さず、記憶の使い方だけを短く出す", async () => {
+    storage.save({ category: "dream", title: "合成の夢の題名", content: "合成の夢の本文", tags: [], project: "myproject" });
 
-    expect(indexLines).toHaveLength(20);
-    expect(indexLines).toEqual(expectedIndices.map((index) => {
-      const entry = entries[index];
-      return `[${entry.category}] ${entry.title} (${entry.id})`;
-    }));
-    expect(output).not.toContain("synthetic body");
-  });
-
-  it("案件decisionが0件なら②のsnippet/configから始まる", async () => {
-    storage.connection.prepare("UPDATE memories SET category = 'dont' WHERE project = ? AND category = 'decision'")
-      .run("myproject");
-
-    const output = await runSessionStart();
-    const indexLines = output.split("\n").filter((line) => /^\[[a-z]+\] /.test(line));
-    const expectedIndices = [56, 50, 44, 38, 32, 26, 5, 6, 4, 3, 20, 19, 18, 17, 59, 58, 57, 55, 54, 53];
-
-    expect(indexLines).toHaveLength(20);
-    expect(indexLines).toEqual(expectedIndices.map((index) => {
-      const entry = entries[index];
-      return `[${entry.category}] ${entry.title} (${entry.id})`;
-    }));
-  });
-
-  it("他案件のdecisionとsnippetとconfigは最近読まれていても索引に出さない", async () => {
-    storage.connection.prepare("UPDATE memories SET last_read_at = '2099-01-01T00:00:00.000Z' WHERE project = ?")
-      .run("otherproject");
-
-    const output = await runSessionStart();
-    const indexLines = output.split("\n").filter((line) => /^\[[a-z]+\] /.test(line));
-    const allEntries = storage.getMinimalIndexEntries("myproject", entries.length);
-    const otherEntries = entries.filter((entry) => entry.project === "otherproject");
-
-    expect(otherEntries.map((entry) => entry.category)).toEqual(expect.arrayContaining(["decision", "snippet", "config"]));
-    expect(indexLines).toHaveLength(20);
-    expect(allEntries).toHaveLength(50);
-    for (const entry of otherEntries) {
-      expect(indexLines.join("\n")).not.toContain(entry.id);
-      expect(allEntries.map((indexEntry) => indexEntry.id)).not.toContain(entry.id);
-    }
-  });
-
-  it("案件指定がなければNULLとunknownのdecisionとsnippetを先に並べて未所属の記憶だけ返す", () => {
-    const indexEntries = storage.getMinimalIndexEntries(undefined, entries.length);
-    const expectedIndices = [20, 19, 18, 17, 25, 24, 23, 22, 21];
-
-    expect(indexEntries).toEqual(expectedIndices.map((index) => {
-      const { id, title, category } = entries[index];
-      return { id, title, category };
-    }));
-  });
-
-  it("記憶インデックスの見出しとメモリ活用ルールの全文を維持する", async () => {
-    const output = await runSessionStart();
-
-    expect(output.split("\n")[0]).toBe("## 記憶インデックス（詳細はサブエージェント経由で memory_get_detail を使用）");
-    expect(output.slice(output.indexOf("## メモリ活用ルール"))).toBe([
-      "## メモリ活用ルール",
-      "- 詳細が必要な場合はサブエージェントに memory_search / memory_get_detail を委譲すること",
-      "- メインコンテキストに記憶の生データを持ち込まない",
-      "- 「覚えろ」と言われたら memory_save で保存すること（MEMORY.mdへの書き込み禁止）",
+    expect(await runSessionStart()).toBe([
+      "## 記憶の使い方",
+      "- 過去の記憶が要る→サブに memory_search・memory_get_detail を任せる。生データを会話に入れない",
+      "- 「覚えろ」→memory_save",
     ].join("\n"));
-  });
-
-  it("同じ60件のDBで開始時の注入全体のトークン概算が変更前の50件索引より少ない", async () => {
-    const legacyEntries = storage.connection.prepare(
-      "SELECT id, title, category FROM memories WHERE state = 'active' AND (project IS NULL OR project = 'unknown' OR project = ?) ORDER BY last_read_at IS NULL, last_read_at DESC, timestamp DESC LIMIT ?",
-    ).all("myproject", 50) as ReturnType<SQLiteStorage["getMinimalIndexEntries"]>;
-    expect(legacyEntries).toHaveLength(50);
-    const legacyIndexSpy = vi.spyOn(SQLiteStorage.prototype, "getMinimalIndexEntries").mockReturnValue(legacyEntries);
-    const legacyOutput = await runSessionStart();
-    legacyIndexSpy.mockRestore();
-
-    const output = await runSessionStart();
-
-    expect(legacyOutput.split("\n").filter((line) => /^\[[a-z]+\] /.test(line))).toHaveLength(50);
-    expect(output.split("\n").filter((line) => /^\[[a-z]+\] /.test(line))).toHaveLength(20);
-    expect(estimateTokens(output)).toBeLessThan(estimateTokens(legacyOutput));
   });
 });
 
 /**
- * heart-extension F3 / F4: context.ts の dream / success セクション組み立てを検証する。
+ * heart-extension F4: context.ts の success セクション組み立てを検証する。
  *
- * - getDreamContent: 直近24h以内の dream 1件 → "### 今朝の夢" + 本文
  * - getSuccessContent: 直近30日以内の success 上位3件 → "### 効いた提案パターン" + 箇条書き
  * - エントリ0件 / 期間外 / DB なし → 空文字を返す（セクション省略）
  */
-describe("context.ts: getDreamContent (F3)", () => {
-  let tmpDir: string;
-  let projectRoot: string;
-  let memoryPath: string;
-  let dbPath: string;
-
-  beforeEach(() => {
-    tmpDir = mkdtempSync(join(tmpdir(), "wasurenagusa-context-dream-test-"));
-    projectRoot = join(tmpDir, "myproject");
-    memoryPath = join(projectRoot, ".wasurenagusa");
-    dbPath = join(memoryPath, config.sqliteFile);
-    mkdirSync(memoryPath, { recursive: true });
-  });
-
-  afterEach(() => {
-    rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  it("直近24h以内に dream 1件 → '### 今朝の夢' を含むセクション文字列を返す", async () => {
-    const storage = new SQLiteStorage(dbPath);
-    storage.initialize(memoryPath);
-    storage.save({
-      category: "dream",
-      title: "霧の中の声",
-      content: "霧の道で誰かが小さく頷いてくれた気がした。",
-      tags: ["dream"],
-      project: "myproject",
-    });
-
-    const out = await getDreamContent(storage, "myproject");
-    storage.close();
-
-    expect(out).toContain("### 今朝の夢");
-    expect(out).toContain("霧の道で誰かが小さく頷いてくれた気がした。");
-  });
-
-  it("dream エントリ 0件 → 空文字を返す（セクション省略）", async () => {
-    const storage = new SQLiteStorage(dbPath);
-    storage.initialize(memoryPath);
-
-    const out = await getDreamContent(storage, "myproject");
-    storage.close();
-
-    expect(out).toBe("");
-  });
-
-  it("dream が25時間以上前 → 空文字を返す（鮮度フィルタ）", async () => {
-    const storage = new SQLiteStorage(dbPath);
-    storage.initialize(memoryPath);
-    storage.save({
-      category: "dream",
-      title: "古い夢",
-      content: "昔見た夢",
-      tags: ["dream"],
-      project: "myproject",
-    });
-    // タイムスタンプを直接書き換えて25時間前にする
-    const oldTimestamp = new Date(Date.now() - 25 * 60 * 60 * 1000)
-      .toISOString()
-      .replace("Z", "+00:00");
-    // SQLite に直接 UPDATE
-    const dbDirect = (storage as unknown as { db: { prepare: (s: string) => { run: (...args: unknown[]) => void } } }).db;
-    dbDirect.prepare("UPDATE memories SET timestamp = ? WHERE category = 'dream'").run(oldTimestamp);
-
-    const out = await getDreamContent(storage, "myproject");
-    storage.close();
-
-    expect(out).toBe("");
-  });
-});
-
 describe("context.ts: getSuccessContent (F4)", () => {
   let tmpDir: string;
   let projectRoot: string;

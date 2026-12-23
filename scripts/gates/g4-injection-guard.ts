@@ -10,7 +10,7 @@
  * circuit-breaker / kill-switch / dead-code-removed / before-after。
  *
  * old g0の1KB下限（MIN_INJECTION_BYTES）は使わない。Phase4はバジェット上限と
- * 最小索引の構成適合（composition）のみを見る（design.md Phase 4 ③に1KB下限の記載はない）。
+ * 構成適合（composition。承認済み原則だけで、記憶の題名も本文も載せない）のみを見る（design.md Phase 4 ③に1KB下限の記載はない）。
  *
  * 各検査は「静的構造検査（ソース走査、G3方式）」または「関数検査（実装関数を合成フィクスチャに
  * 通す、PT-02/PT-03方式）」のいずれか。関数検査は意図的な違反状態のテストを可能にするため、
@@ -141,7 +141,7 @@ export function checkInjectionBudget(deps: InjectionBudgetDeps = { buildInjectio
                 content: `content-${i}`,
               });
             });
-            const result = deps.buildInjection(storage, undefined, budgetTokens, new Date());
+            const result = deps.buildInjection(storage, budgetTokens, new Date());
             if (estimateTokens(result.text) > budgetTokens) violations++;
           } finally {
             storage.close();
@@ -165,7 +165,7 @@ export function checkInjectionBudget(deps: InjectionBudgetDeps = { buildInjectio
 }
 
 // ------------------------------------------------------------------
-// injection-composition: 注入本文が「最小索引」定義に適合する（design.md Data Models）
+// injection-composition: 注入本文が承認済み原則だけで、記憶の題名も本文も載せない
 // ------------------------------------------------------------------
 
 export function checkInjectionComposition(repoRoot: string): CheckResult {
@@ -173,19 +173,13 @@ export function checkInjectionComposition(repoRoot: string): CheckResult {
   const sqliteSrc = read(repoRoot, "src/storage/sqlite.ts") ?? "";
   const violations: string[] = [];
 
-  if (!/getMinimalIndexEntries\(/.test(builderSrc)) violations.push("最小索引取得(getMinimalIndexEntries)を呼んでいない");
+  if (/\$\{e\.title\}/.test(builderSrc)) violations.push("記憶の題名の一覧を差し込んでいる");
   if (!/getInjectablePrinciples\(/.test(builderSrc)) violations.push("確定原則取得(getInjectablePrinciples)を呼んでいない");
-  // 索引側: state='active'のタイトル行のみを対象にすること（本文contentを注入しない）。
-  if (!/state\s*=\s*'active'/.test(sqliteSrc)) violations.push("最小索引がstate='active'を条件にしていない");
-  if (/`\[\$\{e\.category\}\]\s*\$\{e\.title\}\s*\(\$\{e\.id\}\)`/.test(builderSrc) === false &&
-      !/\[\$\{e\.category\}\]\s+\$\{e\.title\}\s+\(\$\{e\.id\}\)/.test(builderSrc)) {
-    violations.push("索引の出力形式が「[カテゴリ] 要旨 (ID)」でない");
-  }
   // 原則側: approved かつ有効期限内のみ（構造的に含める）。
   if (!/approved_at IS NOT NULL/.test(sqliteSrc) || !/valid_until\s*>\s*\?/.test(sqliteSrc)) {
     violations.push("確定原則がapproved_at非NULLかつvalid_until未到来を要求していない");
   }
-  // 全文本文を注入本文へ混入させる経路が無いこと（索引はタイトルのみで本文contentを含めない）。
+  // 全文本文を注入本文へ混入させる経路が無いこと。
   if (/e\.content|entry\.content/.test(builderSrc)) {
     violations.push("注入本文の構成にcontent（本文全文）を含めている");
   }
@@ -213,12 +207,8 @@ export function checkFailLoud(repoRoot: string): CheckResult {
     violations.push("builder.tsのcatch節に全文フォールバックの痕跡がある");
   }
   // context.ts: 「素材が存在するのに注入されなかった」真の欠損が1件以上なら warning(console.error)と
-  // カウンタ計上を行う。索引0件（minimal-index-empty）等の正常系ラベルは BENIGN_SKIP_LABELS で除外し、
-  // 除外後に残る欠損（deficiencySkips）で判定する（rank2: 正当な空索引で偽警告を上げない）。
-  if (!/BENIGN_SKIP_LABELS/.test(contextSrc)) {
-    violations.push("context.tsが正常系ラベル(BENIGN_SKIP_LABELS)を除外していない");
-  }
-  if (!/(deficiencySkips|injectionResult\.skipped)\.length\s*>\s*0/.test(contextSrc)) {
+  // カウンタ計上を行う。
+  if (!/injectionResult\.skipped\.length\s*>\s*0/.test(contextSrc)) {
     violations.push("context.tsが欠損件数を判定していない");
   }
   if (!/console\.error\(["']\[injection\]/.test(contextSrc)) {

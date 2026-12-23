@@ -1,6 +1,6 @@
 import type { Scene } from "./store.js";
 
-const SCENE_HEADER = "場面の注意（今回関係）";
+const SCENE_HEADER = "場面の注意";
 const NOTE_BULLET = "- ";
 
 export interface SceneRender {

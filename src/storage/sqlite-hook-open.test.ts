@@ -87,7 +87,7 @@ describe("SQLiteStorage.openExistingForHook", () => {
 
     storage = SQLiteStorage.openExistingForHook(dbPath, { mode: "index" });
     expect(storage.getBusyTimeout()).toBe(100);
-    expect(storage.getMinimalIndexEntries("fixture-project", 1)).toEqual([
+    expect(storage.connection.prepare("SELECT id, title, category FROM memories").all()).toEqual([
       { id: "fixture-memory", title: "fixture title", category: "dont" },
     ]);
     expect(() => storage.connection.prepare("DELETE FROM memories").run()).toThrow();
@@ -111,7 +111,7 @@ describe("SQLiteStorage.openExistingForHook", () => {
 
     expect(storage.supportsCorrectionHooks).toBe(false);
     expect(storage.getBusyTimeout()).toBe(100);
-    expect(storage.getMinimalIndexEntries("fixture-project", 1)).toEqual([
+    expect(storage.connection.prepare("SELECT id, title, category FROM memories").all()).toEqual([
       { id: "fixture-memory", title: "fixture title", category: "dont" },
     ]);
     storage.close();

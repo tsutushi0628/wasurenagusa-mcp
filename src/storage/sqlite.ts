@@ -1791,46 +1791,6 @@ export class SQLiteStorage {
     return result;
   }
 
-  /**
-   * 注入ビルダ用の最小索引を取得する（design.md「最小索引」定義・タスク4.2）。
-   * state='active' のタイトル行を、案件のdecision、案件のsnippet/config、案件未所属のdecision/snippet、
-   * その他の順に返す。各段内はlast_read_at降順、timestamp降順で上限 limit 件まで返す。本文（content）は含めない
-   * （全文を持ち回るコード経路を作らないため。索引のみ→詳細は memory_get_detail へpull）。
-   */
-  getMinimalIndexEntries(currentProject: string | undefined, limit: number): Array<{
-    id: string;
-    title: string;
-    category: MemoryCategory;
-  }> {
-    let query =
-      "SELECT id, title, category FROM memories WHERE state = 'active' AND (project IS NULL OR project = 'unknown'";
-    const params: string[] = [];
-    if (currentProject) {
-      query += " OR project = ?";
-      params.push(currentProject);
-    }
-    // オーナー指摘の規則は訂正注入の経路で場面ごとに出すので、索引には載せない（ID・場面の行で枠を食わない）
-    query += ") AND tags NOT LIKE '%owner-rule%' AND tags NOT LIKE '%owner_correction%' ORDER BY CASE";
-    if (currentProject) {
-      query += " WHEN project = ? AND category = 'decision' THEN 0";
-      query += " WHEN project = ? AND category IN ('snippet', 'config') THEN 1";
-      params.push(currentProject, currentProject);
-    }
-    query += " WHEN (project IS NULL OR project = 'unknown') AND category IN ('decision', 'snippet') THEN 2 ELSE 3 END,";
-    query += " last_read_at IS NULL, last_read_at DESC, timestamp DESC LIMIT ?";
-
-    const rows = this.db.prepare(query).all(...params, limit) as Array<{
-      id: string;
-      title: string;
-      category: string;
-    }>;
-    return rows.map((row) => ({
-      id: row.id,
-      title: row.title,
-      category: row.category as MemoryCategory,
-    }));
-  }
-
   readConfigEntries(currentProject?: string): MemoryEntry[] {
     return this.readEntriesByCategory("config", currentProject);
   }
@@ -2018,7 +1978,7 @@ export class SQLiteStorage {
    * 忘却で archived にした記憶の一覧を返す（アンアーカイブ導線の発見経路・読み取り専用）。
    *
    * state='archived' の行のみを対象にし（他 state=active/deleted には触れない）、本文（content）は
-   * 含めず索引情報だけを返す（全文を持ち回るコード経路を作らない設計＝getMinimalIndexEntries と同方針）。
+   * 含めず索引情報だけを返す（全文を持ち回るコード経路を作らない設計）。
    * 並び順は最終参照時刻の新しい順→timestamp降順（直近まで使っていた退避を上位に出す）。
    * 復元は restoreArchived(ids) が担い、こちらは選定のための読み取りだけを行う。
    */

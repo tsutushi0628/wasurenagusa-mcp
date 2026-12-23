@@ -1183,7 +1183,7 @@ describe("owner correction injection policy", () => {
     const injectSub = async () => {
       output = "";
       expect(await runRulesCli(["inject-sub", "--project", input.project, "--query", input.query])).toBe(0);
-      return output.split("場面の注意（今回関係）");
+      return output.split("場面の注意");
     };
     const allKeys = [linked.bundleKey, unlinked.bundleKey, toneKey].sort();
     expect(related()).toEqual(allKeys);

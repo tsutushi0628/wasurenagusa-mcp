@@ -801,7 +801,7 @@ describe("analyze Stop correction recovery", () => {
       .toMatchObject({ status: "rejected" });
   });
 
-  it("WASURENAGUSA_CORRECTION_LOOP未設定のv10でも開始索引を出す", async () => {
+  it("WASURENAGUSA_CORRECTION_LOOP未設定のv10でも開始時の案内を出す", async () => {
     createV10DatabaseWithIndex();
     delete process.env.WASURENAGUSA_CORRECTION_LOOP;
     const context = await import("./context.js");
@@ -822,7 +822,8 @@ describe("analyze Stop correction recovery", () => {
       stdoutWriteSpy.mockRestore();
     }
 
-    expect(stdoutChunks.join("")).toContain("synthetic-index-title");
+    expect(stdoutChunks.join("")).toContain("## 記憶の使い方");
+    expect(stdoutChunks.join("")).not.toContain("synthetic-index-title");
     const database = new Database(join(memoryPath, "memory.db"), { readonly: true });
     try {
       expect(database.prepare("SELECT version FROM schema_version").get()).toEqual({ version: 10 });
@@ -833,6 +834,8 @@ describe("analyze Stop correction recovery", () => {
   });
 
   it("UserPromptSubmitとStopの本番関数で反復規則を確定し、別SessionStartへ本文を出す", async () => {
+    // 規則には期限があるので、発言の日付に時計を合わせる（合わせないと、日がたつと期限切れで落ちる）
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-10-03T00:02:00.000Z") });
     process.env.WASURENAGUSA_CORRECTION_LOOP = "on";
     process.env.WASURENAGUSA_CORRECTION_INJECT = "on";
     const stdoutChunks: string[] = [];
@@ -889,10 +892,11 @@ describe("analyze Stop correction recovery", () => {
       const startTranscript = writeTranscript([]);
       attachContextStdin(startTranscript, "third-session", "SessionStart", { source: "startup" });
       expect(await context.main()).toBe("emitted");
-      expect(stdoutChunks.join("")).toContain("オーナーの過去の指摘（今回関係）");
+      expect(stdoutChunks.join("")).toContain("オーナーの過去の指摘");
       expect(stdoutChunks.join("")).toContain("質問に回答する");
     } finally {
       stdoutWriteSpy.mockRestore();
+      vi.useRealTimers();
     }
   });
 

@@ -127,7 +127,7 @@ SessionStart Hook の出力形式をプロジェクトごとに切り替えら�
 | モード | 説明 | 推奨環境 |
 |--------|------|----------|
 | **injection**（デフォルト） | 記憶の全文をセッション開始時に注入 | サブエージェント非対応環境（Cursor、Windsurf 等） |
-| **agent** | タイトルインデックスのみ注入。詳細はサブエージェント経由で `memory_get_detail` を使って取得 | Claude Code + Agent Teams |
+| **agent** | 関係する過去の指摘と短い案内だけを注入。記憶はサブエージェント経由で `memory_get_detail` を使って取得 | Claude Code + Agent Teams |
 
 ### 設定方法
 

@@ -162,7 +162,7 @@ describe("owner correction retrieval", () => {
     expect(belowThreshold).toBeNull();
   });
 
-  it("対象語から推定したtopic keyが一致すればR=1にする", () => {
+  it("話題の語が発言と決まりの両方にあれば高い関連度にする", () => {
     const score = scoreCorrectionRelevance({
       query: "全文提示",
       queryTerms: ["全文提示"],
@@ -170,7 +170,7 @@ describe("owner correction retrieval", () => {
       topicKey: "document_delivery",
     });
 
-    expect(score).toBe(1);
+    expect(score).toBeGreaterThan(0.9);
   });
 
   it("常時規則も関連候補へ含め、冷却後は関連分から再提示する", () => {
@@ -187,7 +187,7 @@ describe("owner correction retrieval", () => {
     expect(first.related.map((rule) => rule.bundleKey)).toContain("always-related");
   });
 
-  it("文案・報告の型対象でFTS語が重ならないtopic規則を取得する", () => {
+  it("話題が同じでも、決まりの中身と語が重ならなければ出さない", () => {
     addRule({ bundleKey: "topic-only", ruleText: "照合して提示する", topicKey: "document_delivery" });
 
     const result = retrieveCorrectionCandidates(storage, {
@@ -197,10 +197,19 @@ describe("owner correction retrieval", () => {
       at: "2026-10-03T00:00:00.000Z",
     });
 
-    expect(result.related.map((rule) => rule.bundleKey)).toContain("topic-only");
-    expect(result.related.find((rule) => rule.bundleKey === "topic-only")?.relevance).toBe(1);
+    expect(result.related).toEqual([]);
   });
 
+  it.each([
+    ["報告", "document_delivery", "この件を報告して", "報告は番号を付けて並べる"],
+    ["確認", "verification", "予定を確認したい", "引用の確認は原本で行う"],
+    ["作業", "delegation_roles", "午後の作業を教えて", "作業は小さい単位に分けて委譲する"],
+    ["保存", "storage_location", "画像を保存したい", "契約書の保存先は案件ごとに分ける"],
+  ])("どの発言にも出る「%s」が重なっただけでは関係ありにしない", (_term, topicKey, query, ruleText) => {
+    const { text, terms } = extractCorrectionQuery(query);
+
+    expect(scoreCorrectionRelevance({ query: text, queryTerms: terms, ruleText, topicKey })).toBeNull();
+  });
   it("model_routingはモデル名だけで一致せず、作業種別と完全なモデルが一致する", () => {
     addRule({
       bundleKey: "route-implementation-sonnet",

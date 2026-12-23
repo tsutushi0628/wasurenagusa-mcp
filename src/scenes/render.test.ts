@@ -13,14 +13,14 @@ describe("renderScenes", () => {
       { ...first, id: "c", title: "別の場面", notes: ["作業先を照合"] },
     ];
     expect(renderScenes(scenes, ["　－ ＡＢＣを確認　"])).toEqual({
-      text: "場面の注意（今回関係）\n[最初の場面]\n- 結果を照合\n[別の場面]\n- 作業先を照合",
+      text: "場面の注意\n[最初の場面]\n- 結果を照合\n[別の場面]\n- 作業先を照合",
       emittedSceneIds: ["a", "c"],
     });
   });
 
   it("行頭に箇条書き記号がある注意はそのまま出す", () => {
     expect(renderScenes([{ ...first, notes: ["- 作業先を照合", "結果を照合"] }], [])).toEqual({
-      text: "場面の注意（今回関係）\n[最初の場面]\n- 作業先を照合\n- 結果を照合",
+      text: "場面の注意\n[最初の場面]\n- 作業先を照合\n- 結果を照合",
       emittedSceneIds: ["a"],
     });
   });
