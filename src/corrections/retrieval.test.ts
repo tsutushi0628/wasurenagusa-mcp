@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { initializeCorrectionSchema } from "../storage/correction-schema.js";
 import { migrateV11ToV12, migrateV12ToV13 } from "../storage/migration.js";
 import { SQLiteStorage } from "../storage/sqlite.js";
+import { recordExplicitRule } from "./explicit.js";
 import {
   extractCorrectionQuery,
   retrieveCorrectionCandidates,
@@ -551,6 +552,39 @@ describe("owner correction retrieval", () => {
     });
 
     expect(result.ftsCandidateCount).toBe(40);
+  });
+
+  it("記録した指摘を、自動で見つけた決まりより先に出す", () => {
+    const { bundleKey } = recordExplicitRule(storage, { rule: "請求書の宛名は登記の表記に合わせる", scene: "請求書の宛名を直すとき", at: "2026-10-02T00:00:00.000Z" });
+    addRule({ bundleKey: "detected", ruleText: "全文提示の合成規則", topicKey: "document_delivery" });
+
+    const { related } = retrieveCorrectionCandidates(storage, {
+      project: "fixture-project", scope: "backend", query: "請求書の宛名を直して全文提示", at: "2026-10-03T00:00:00.000Z",
+    });
+
+    expect(related.map((rule) => rule.bundleKey)).toEqual([bundleKey, "detected"]);
+  });
+
+  it("決まりが1件しか無くても、ありふれた語が1つ重なっただけでは出さない", () => {
+    recordExplicitRule(storage, { rule: "確認してから報告する", scene: "合成の場面", at: "2026-10-02T00:00:00.000Z" });
+
+    const { related } = retrieveCorrectionCandidates(storage, {
+      project: "fixture-project", scope: "backend", query: "在庫一覧の数値を確認", at: "2026-10-03T00:00:00.000Z",
+    });
+
+    expect(related).toEqual([]);
+  });
+
+  it("エディタが付ける選択範囲の語では決まりを出さない", () => {
+    addRule({ bundleKey: "detected", ruleText: "全文提示の合成規則", topicKey: "document_delivery" });
+
+    const { related, query } = retrieveCorrectionCandidates(storage, {
+      project: "fixture-project", scope: "backend", at: "2026-10-03T00:00:00.000Z",
+      query: "<ide_selection>全文提示の合成規則</ide_selection>これ直して",
+    });
+
+    expect(query.text).toBe("これ直して");
+    expect(related).toEqual([]);
   });
 
   it("空検索はFTSを呼ばず、関連候補を返さない", () => {

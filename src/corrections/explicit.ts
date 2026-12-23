@@ -263,6 +263,10 @@ export function countExplicitRules(db: Pick<Database.Database, "prepare">): { bu
 /** エディタが発言の前に付ける「開いているファイル・選択範囲」の札。オーナーの言葉ではないので照合に使わない。 */
 const EDITOR_CONTEXT = /<(ide_[a-z_]+)>[\s\S]*?<\/\1>/gu;
 
+export function stripEditorContext(text: string): string {
+  return text.replace(EDITOR_CONTEXT, " ");
+}
+
 const EXPLICIT_STOPWORDS = new Set(["ok", "and", "the", "for", "not", "but", "with", "this", "that", "you", "are", "from", "はい", "うん", "keep-alive", "alive", "keep","する", "して", "ください", "下さい", "ほしい", "欲しい", "こと", "もの", "ため", "よう", "とき", "それ", "これ", "あれ", "どれ", "ので", "から", "まで", "です", "ます", "した", "いる", "ある", "なる", "できる", "お願い", "おねがい", "たい", "ない", "よろしく"]);
 
 function normalizeText(value: string): string {
@@ -367,6 +371,9 @@ export function scoreExplicitRules(query: string, documents: readonly ExplicitRu
  * 前の採点（0.3）と比べ、出す件数は4割強減り、もう一度出すべき決まりを出せた率は 0.38 → 0.35。
  */
 export const EXPLICIT_MIN_RELEVANCE = 0.12;
+/** 決まりが少ないうちは、ありふれた語かどうかを件数から見分けられない。その間は前の境目のままにする。 */
+export const EXPLICIT_FEW_RULES = 50;
+export const EXPLICIT_FEW_RULES_MIN_RELEVANCE = 0.3;
 
 export interface ScoredExplicitRule { bundleKey: string; version: number; ruleText: string; scene: string; visibility: "owner" | "project"; project: string; relevance: number; lastSeenAt: string; occurrenceCount: number }
 
@@ -375,7 +382,7 @@ export function rankExplicitRules(
   db: Pick<Database.Database, "prepare">,
   input: { query: string; project: string; limit?: number; minRelevance?: number; graduationMode?: GraduationMode },
 ): ScoredExplicitRule[] {
-  const query = input.query.replace(EDITOR_CONTEXT, " ");
+  const query = stripEditorContext(input.query);
   const terms = explicitQueryTerms(query);
   if (terms.length === 0) return [];
   const rows = db.prepare(`
@@ -387,7 +394,8 @@ export function rankExplicitRules(
       AND (b.visibility = 'owner' OR b.project = ?)
       ${correctionGraduationExclusionSql(db, input.graduationMode)}
   `).all(EXPLICIT_TOPIC_KEY, input.project) as Array<{ bundle_key: string; version: number; rule_text: string; scene: string; visibility: "owner" | "project"; project: string; last_seen_at: string; occurrence_count: number; excerpts: string | null }>;
-  const minRelevance = input.minRelevance ?? EXPLICIT_MIN_RELEVANCE;
+  const defaultMinRelevance = rows.length < EXPLICIT_FEW_RULES ? EXPLICIT_FEW_RULES_MIN_RELEVANCE : EXPLICIT_MIN_RELEVANCE;
+  const minRelevance = input.minRelevance ?? defaultMinRelevance;
   const scores = scoreExplicitRules(
     query, rows.map((row) => ({ scene: row.scene, rule: row.rule_text, excerpts: row.excerpts ?? "" })), terms,
   );

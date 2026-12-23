@@ -2,7 +2,7 @@ import type Database from "better-sqlite3";
 import { readCorrectionFeatureModes, type CorrectionFeatureModes } from "./environment-mode.js";
 import { correctionPrincipleCandidateFilter } from "./principles.js";
 import { extractShortCjkTokens, SQLiteStorage, tokenizeForFts } from "../storage/sqlite.js";
-import { rankExplicitRules } from "./explicit.js";
+import { rankExplicitRules, stripEditorContext } from "./explicit.js";
 import { correctionGraduationExclusionSql } from "./graduation.js";
 
 interface CorrectionPrincipleExclusion {
@@ -148,7 +148,7 @@ function stripQuotedText(text: string): string {
 }
 
 export function extractCorrectionQuery(query: string): CorrectionQuery {
-  const bounded = Array.from(query.normalize("NFKC")).slice(0, MAX_QUERY_CHARACTERS).join("");
+  const bounded = Array.from(stripEditorContext(query).normalize("NFKC")).slice(0, MAX_QUERY_CHARACTERS).join("");
   const text = Array.from(stripQuotedText(bounded).replace(/\s+/gu, " ").trim())
     .slice(0, MAX_QUERY_CHARACTERS)
     .join("");
@@ -547,9 +547,10 @@ function readTopicRules(
 
 export function retrieveCorrectionCandidates(
   storage: SQLiteStorage,
-  input: CorrectionRetrievalInput,
+  request: CorrectionRetrievalInput,
   featureModes: CorrectionFeatureModes = readCorrectionFeatureModes(),
 ): CorrectionRetrievalResult {
+  const input = { ...request, query: stripEditorContext(request.query) };
   if (!input.project || !input.scope) throw new Error("correction retrieval requires project and scope");
   if (!Number.isFinite(Date.parse(input.at))) throw new Error("correction retrieval time must be valid");
 
@@ -640,8 +641,8 @@ export function retrieveCorrectionCandidates(
       visibility: ownerScopeBehaviorKeys.has(correctionRuleIdentity(entry.rule)) ? "owner" : entry.rule.visibility,
       relevance: entry.relevance,
     }));
+  // 点の付け方が違うので混ぜて並べない。オーナーの指摘として記録した決まりを先に出す。
   const related = [...explicitRules, ...relatedDetector]
-    .sort((left, right) => right.relevance - left.relevance)
     .slice(0, MAX_FTS_CANDIDATES);
 
   return { query, alwaysOn, projectRules, related, candidates, ftsCandidateCount };
